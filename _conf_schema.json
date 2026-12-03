@@ -802,14 +802,14 @@
   "character_reference_url": {
     "type": "string",
     "default": "https://animadex.net",
-    "description": "AnimaDex 外观参考 HTTP 地址",
-    "hint": "规范 tag 定位后查询结构化外观标签。可改成本地 AnimaDex Web 服务地址；留空关闭外观在线查询。与 animadex_mcp_url 分开，不需要额外 MCP 服务。"
+    "description": "AnimaDex 角色与画师参考 HTTP 地址",
+    "hint": "用于已确认角色的外观参考和画师名字核对。可改成本地 AnimaDex Web 服务地址；留空时跳过这个来源。与 animadex_mcp_url 分开。"
   },
   "character_lookup_timeout": {
     "type": "float",
     "default": 6.0,
     "description": "角色查询每阶段超时（秒）",
-    "hint": "名字库下载、在线名称兜底、外观参考查询各自有总超时，防止多个镜像逐个长时间等待。缓存命中时不联网。"
+    "hint": "每个名字库文件的单次请求、在线名称兜底及外观参考查询的超时。名字库主源失败后可单独走一次镜像。"
   },
   "character_cache_hours": {
     "type": "float",

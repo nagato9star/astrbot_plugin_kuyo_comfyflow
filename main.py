@@ -264,6 +264,7 @@ class ComfyUIDirectPlugin(Star):
         self._animadex = AnimaDexClient(
             mcp_url=str(cfg.get("animadex_mcp_url") or "http://127.0.0.1:11451/mcp"),
             timeout=float(cfg.get("animadex_timeout") or 8.0),
+            gallery_url=str(cfg.get("character_reference_url", "https://animadex.net") or ""),
         )
 
         self._character_lookup = CharacterTagLookup(

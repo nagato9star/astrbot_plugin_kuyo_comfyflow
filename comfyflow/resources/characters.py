@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 NAME_ROOT = "https://raw.githubusercontent.com/Jannchie/danbooru-tag-index/master/data/translations/"
+NAME_MIRROR_ROOT = "https://cdn.jsdelivr.net/gh/Jannchie/danbooru-tag-index@master/data/translations/"
 NAME_FILES = ("character_official.json", "character_manual.json", "zh_rejected.json")
 MAX_BYTES = 4 * 1024 * 1024
 
@@ -191,6 +192,18 @@ class CharacterTagLookup:
             except OSError:
                 pass  # The in-memory lookup remains usable on a read-only filesystem.
 
+    async def _download_names_file(self, name: str) -> dict | None:
+        """单个文件失败时改走同一数据集的镜像。"""
+        for root in (NAME_ROOT, NAME_MIRROR_ROOT):
+            try:
+                async with asyncio.timeout(self.timeout):
+                    data = await self._json(root + name)
+                if isinstance(data, dict):
+                    return data
+            except (httpx.HTTPError, ValueError, TimeoutError):
+                continue
+        return None
+
     async def _load_names(self, allow_download: bool = True) -> None:
         if not self.loaded:
             try:
@@ -238,22 +251,15 @@ class CharacterTagLookup:
         ):
             return
         self._retry_at = time.monotonic() + 60
-        try:
-            async with asyncio.timeout(self.timeout):
-                data = await asyncio.gather(
-                    *(self._json(NAME_ROOT + name) for name in NAME_FILES),
-                    return_exceptions=True,
-                )
-            if not all(isinstance(item, dict) for item in data):
-                return
-            entries = await asyncio.to_thread(name_entries, *data)
-            if not entries:
-                return
-            await asyncio.to_thread(self._index, entries)
-            self.loaded_at = time.time()
-            await self._persist()
-        except (httpx.HTTPError, ValueError, TimeoutError):
-            pass  # Keep the previous index if a refresh fails.
+        data = await asyncio.gather(*(self._download_names_file(name) for name in NAME_FILES))
+        if not all(isinstance(item, dict) for item in data):
+            return
+        entries = await asyncio.to_thread(name_entries, *data)
+        if not entries:
+            return
+        await asyncio.to_thread(self._index, entries)
+        self.loaded_at = time.time()
+        await self._persist()
 
     async def _ensure_names(self) -> None:
         if self._names_task is None or self._names_task.done():
@@ -316,7 +322,7 @@ class CharacterTagLookup:
             task.add_done_callback(lambda done: self._detail_tasks.pop(tag, None))
         return await asyncio.shield(task)
 
-    async def lookup(self, query: str, limit: int = 5) -> dict:
+    async def lookup(self, query: str, limit: int = 5, *, include_appearance: bool = True) -> dict:
         query = str(query).strip()[:160]
         key = normalize_name(query)
         if not key:
@@ -395,7 +401,7 @@ class CharacterTagLookup:
         matches = sorted(matches, key=lambda entry: (len(entry["tag"]), entry["tag"]))
         total = len(matches)
         selected = copy.deepcopy(matches[:limit])
-        if total == 1 and exact:
+        if include_appearance and total == 1 and exact:
             entry = selected[0]
             if not entry.get("appearance_tags"):
                 detail = await self._get_reference(entry["tag"])
@@ -404,7 +410,10 @@ class CharacterTagLookup:
                     entry["appearance_source"] = "AnimaDex 角色样例"
             else:
                 entry["appearance_source"] = "配置／本地角色库"
-        return {"query": query, "matches": selected, "total": total, "exact": exact}
+        return {
+            "query": query, "matches": selected, "total": total, "exact": exact,
+            "index_unavailable": self.enabled and not self.base_entries,
+        }
 
     async def close(self) -> None:
         tasks = [
@@ -422,6 +431,8 @@ class CharacterTagLookup:
 def format_character_result(result: dict) -> str:
     matches = result.get("matches") or []
     if not matches:
+        if result.get("index_unavailable"):
+            return f"角色查询暂不可用：{result['query']}。名字索引尚未就绪，在线兜底也没有确认到角色。可稍后重试或使用已核实的 tag。"
         return f"未找到角色：{result['query']}。可换日文／英文名，或在 character_aliases 中添加已核实的映射。"
     if result.get("total", len(matches)) > 1 or not result.get("exact"):
         lines = [
@@ -437,6 +448,7 @@ def format_character_result(result: dict) -> str:
         f"【角色 {result['query']}】",
         f"角色 tag: {entry['tag']}",
         f"名称来源: {entry.get('source', 'Danbooru')}",
+        f"名称关键词: {entry['tag'].split('_(', 1)[0].replace('_', ' ')}",
     ]
     if entry.get("copyright"):
         lines.append(f"作品 tag: {entry['copyright']}")

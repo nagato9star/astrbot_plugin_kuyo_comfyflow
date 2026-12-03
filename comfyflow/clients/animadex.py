@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 
 import httpx
+
+from ..resources.identity import exact_reference, reference_name_key
 
 DEFAULT_MCP_URL = "http://127.0.0.1:11451/mcp"
 DEFAULT_TIMEOUT = 8.0
@@ -64,8 +67,10 @@ class AnimaDexClient:
         self,
         mcp_url: str = DEFAULT_MCP_URL,
         timeout: float = DEFAULT_TIMEOUT,
+        gallery_url: str = "https://animadex.net",
     ) -> None:
         self._mcp_url = mcp_url
+        self._gallery_url = gallery_url.rstrip("/")
         self._timeout = timeout
         self._client: httpx.AsyncClient | None = None
         self._session_id: str | None = None
@@ -186,6 +191,35 @@ class AnimaDexClient:
     async def get_character(self, slug: str) -> str:
         """获取单个角色详情（需 slug，如 hatsune_miku）。"""
         return await self.call_tool("get-character", {"slug": str(slug or "").strip()})
+
+    async def gallery_artist(self, query: str) -> dict | None:
+        """从 AnimaDex 画师目录确认规范名，返回独立于 MCP 的结构化结果。"""
+        if not self._gallery_url:
+            return None
+        try:
+            client = await self._ensure_client()
+            async with asyncio.timeout(self._timeout):
+                response = await client.get(
+                    self._gallery_url + "/api/artists/search",
+                    params={"q": reference_name_key(query), "page": 1},
+                )
+                response.raise_for_status()
+                data = response.json()
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, ValueError):
+            return None
+        entries = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            return None
+        rows = []
+        for row in entries:
+            if not isinstance(row, dict) or not row.get("slug") or not row.get("trigger"):
+                continue
+            aliases = [row.get("name") or "", row["trigger"]]
+            # AnimaDex 索引可用括号内的公开笔名检索，例如 Ask (Askzy)。
+            if qualifier := re.search(r"\(([^()]*)\)$", row.get("name") or ""):
+                aliases.append(qualifier[1])
+            rows.append({"slug": row["slug"], "artist": row["trigger"], "aliases": aliases})
+        return exact_reference(rows, query, "slug", "aliases")
 
     async def search_artists(self, query: str, page: int = 1) -> str:
         """搜索画师，返回名称和触发词。"""

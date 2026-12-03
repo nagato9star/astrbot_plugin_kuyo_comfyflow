@@ -44,7 +44,7 @@ _DRAW_DESC = (
     "省略可选参数沿用工作流。可按画风、角色、服饰或效果需求主动用 comfyui_lookup 查询并选用 LoRA；"
     "可用 aspect_ratio 和 megapixels 覆盖画幅比例与目标像素，工作流没有分辨率选择器时按当前画布像素量换算宽高；"
     "按用途、类别或标签查询资源时传 model_family；完整已知文件名可跨家族查找。使用前核对资源与当前家族兼容，并采用返回的文件名、推荐权重和已知触发词。"
-    "使用 LoRA 时应带上已知触发词，沿用工作流内置 LoRA 也不能假设会自动补词；有独立触发词映射时填写 trigger_words，否则写入 prompt，已生效的词不重复添加。未知触发词先查询，不编造。"
+    "使用 LoRA 时应带上已知触发词，沿用工作流内置 LoRA 也不能假设会自动补词；已知触发词填写 trigger_words，工作流没有独立触发词输入时自动并入正向 prompt，正文已含的词不重复添加。未知触发词先查询，不编造。"
     "复用配方用 comfyui_recipe_draw。"
     + _ASYNC_GENERATION_HINT
 )
@@ -94,6 +94,11 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                     "type": "string",
                     "description": "画师风格串。可根据用户期望的画风主动选择有依据的规范画师标签；仅在家族支持画师/tag 提示词时使用，未知名称先用 comfyui_lookup(type=artist) 核实；用户明确不指定画师时不填",
                 },
+                "artist_mode": {
+                    "type": "string",
+                    "enum": ["append", "replace"],
+                    "description": "只要填写 artist 就明确指定。额外加画师传 append，明确换成指定画师传 replace。省略时按工作流映射。",
+                },
                 "quality": {
                     "type": "string",
                     "description": "画质词。用户没要求画质就不要填",
@@ -104,7 +109,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 },
                 "trigger_words": {
                     "type": "string",
-                    "description": "使用 LoRA 时应同步填写其已知触发词，包括沿用工作流内置的 LoRA，无需用户另外提出。从 lookup/civitai_search 返回值或用户提供的信息中取用，保留原始格式，多个用逗号分隔；没有独立触发词映射时写入 prompt，已有生效触发词不重复添加。查询仍未提供时不编造，可省略并继续使用 LoRA",
+                    "description": "使用 LoRA 时应同步填写其已知触发词，包括沿用工作流内置的 LoRA，无需用户另外提出。从 lookup/civitai_search 返回值或用户提供的信息中取用，保留原始格式，多个用逗号分隔；没有独立触发词输入时插件会将正文缺少的词并入正向 prompt。查询仍未提供时不编造，可省略并继续使用 LoRA",
                 },
                 "steps": {
                     "type": "number",
@@ -505,6 +510,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
 
         for source, target in (
             ("artist", "artist"),
+            ("artist_mode", "artist_mode"),
             ("quality", "quality"),
             ("trigger_words", "trigger_words"),
             ("negative", "negative"),

@@ -16,6 +16,8 @@ import httpx
 
 from astrbot.api import logger
 
+from ..resources.identity import exact_reference, reference_name_key
+
 USER_AGENT = "AstrBot-KuyoComfyFlow/2.7 (+astrbot_plugin_kuyo_comfyflow)"
 
 # 聚合 tag 时排除的通用质量/评分词
@@ -88,33 +90,22 @@ class DanbooruClient:
         return None
 
     async def _find_artist(self, query: str) -> dict | None:
-        artists = await self._get(
-            "/artists.json", {"search[name_matches]": f"*{query}*", "limit": 5}
-        )
-        if not artists:
+        key = reference_name_key(query).replace("*", "")
+        if not key:
             return None
-        q = query.lower()
-        for a in artists:
-            names = [str(a.get("name", ""))] + [str(n) for n in (a.get("other_names") or [])]
-            if any(q in n.lower() for n in names):
-                return a
-        return artists[0]
+        artists = await self._get(
+            "/artists.json", {"search[name]": key, "limit": 10}
+        )
+        return exact_reference(artists, query, "name", "other_names") if isinstance(artists, list) else None
 
     async def _find_character(self, query: str) -> dict | None:
-        q_tag = "_".join(query.strip().split()).replace("*", "")
-        tags = await self._get(
-            "/tags.json",
-            {"search[name_matches]": f"*{q_tag}*", "search[category]": 4, "limit": 5},
-        )
-        if not tags:
+        key = reference_name_key(query).replace("*", "")
+        if not key:
             return None
-        q = query.lower()
-        q_norm = q_tag.lower()
-        for t in tags:
-            names = [str(t.get("name", ""))] + [str(a) for a in (t.get("aliases") or [])]
-            if any(q in n.lower() or q_norm in n.lower() for n in names):
-                return t
-        return tags[0]
+        tags = await self._get(
+            "/tags.json", {"search[name_matches]": key, "search[category]": 4, "limit": 10}
+        )
+        return exact_reference(tags, query, "name", "aliases") if isinstance(tags, list) else None
 
     async def search_artist(self, query: str, limit: int = 30) -> dict | None:
         """查画师：返回 {artist, aliases, posts, url}；未找到返回 None。"""
