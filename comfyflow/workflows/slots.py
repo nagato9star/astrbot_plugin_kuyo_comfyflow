@@ -838,7 +838,7 @@ def detect_slots(wf: dict, object_info: dict | None = None) -> dict[str, dict]:
         if len(matches) == 1:
             slots[role] = _slot(matches[0], wf, role)
     if roles.get("artist"):
-        slots["artist"] = _slot(roles["artist"], wf, "artist")
+        slots["artist"] = _slot(roles["artist"], wf, "artist", mode="append")
     if roles.get("quality"):
         slots["quality"] = _slot(roles["quality"], wf, "quality", mode="append")
     if roles.get("triggers"):
@@ -999,6 +999,16 @@ def _classify_prompt_role(text: str) -> str:
     return "main"
 
 
+_PROMPT_ROLE_TITLES = {
+    "画师": "artist", "画师串": "artist", "artist": "artist", "artist prompt": "artist",
+    "质量": "quality", "质量(不动)": "quality", "quality": "quality", "quality prompt": "quality",
+    "简单描述提示词": "main", "主提示词": "main", "正面提示词": "main",
+    "main prompt": "main", "positive prompt": "main",
+    "触发词": "triggers", "lora 触发词": "triggers",
+    "trigger words": "triggers", "lora trigger words": "triggers",
+}
+
+
 def _find_prompt_roles(wf: dict) -> dict[str, str | None]:
     roles: dict[str, str | None] = {
         "artist": None,
@@ -1007,6 +1017,15 @@ def _find_prompt_roles(wf: dict) -> dict[str, str | None]:
         "triggers": None,
         "main_alt": None,
     }
+    # 此处收到的是正向编码器的上游图，标题优先于文本与拼接顺序。
+    titled: dict[str, list[str]] = {}
+    for nid, node in wf.items():
+        if node.get("class_type") == "CR Prompt Text":
+            title = str((node.get("_meta") or {}).get("title") or "").strip().casefold()
+            if role := _PROMPT_ROLE_TITLES.get(title.replace("（", "(").replace("）", ")")):
+                titled.setdefault(role, []).append(nid)
+    roles.update({role: nodes[0] for role, nodes in titled.items() if len(nodes) == 1})
+    named_ids = {nid for nodes in titled.values() for nid in nodes}
     joins = [nid for nid, n in wf.items() if isinstance(n, dict) and n.get("class_type") == "JoinStringMulti"]
     if joins:
         for jid in joins:
@@ -1026,7 +1045,7 @@ def _find_prompt_roles(wf: dict) -> dict[str, str | None]:
                 if not isinstance(link, list) or not link:
                     continue
                 tid, tn = _follow_prompt_node(wf, str(link[0]))
-                if tn.get("class_type") != "CR Prompt Text":
+                if tn.get("class_type") != "CR Prompt Text" or tid in named_ids:
                     continue
                 text = str((tn.get("inputs") or {}).get("prompt", ""))
                 if not text.strip():
@@ -1052,18 +1071,20 @@ def _find_prompt_roles(wf: dict) -> dict[str, str | None]:
     candidates = [
         (nid, str((n.get("inputs") or {}).get("prompt", "")))
         for nid, n in wf.items()
-        if isinstance(n, dict) and n.get("class_type") == "CR Prompt Text"
+        if isinstance(n, dict) and n.get("class_type") == "CR Prompt Text" and nid not in named_ids
     ]
     seen_at = False
     for nid, text in candidates:
         role = _classify_prompt_role(text)
         if role == "triggers" and not seen_at and roles["artist"] is None:
             role = "artist"
-        if role == "artist":
+        if role == "artist" and roles["artist"] is None:
             roles["artist"] = nid
             seen_at = True
             break
     others = [(nid, t) for nid, t in candidates if nid != roles["artist"]]
+    if roles["main"] is not None:
+        return roles
     if others:
         roles["main"] = max(others, key=lambda x: len(x[1]))[0]
     else:
@@ -1455,6 +1476,22 @@ def _merge_artist_into_prompt(prompt: str, artist: str) -> tuple[str, bool]:
     return f"{p}, {a}", True
 
 
+def _prepend_trigger_words(prompt: str, trigger_words: str) -> str:
+    """把正文里没有的 LoRA 触发词按原样放在开头。"""
+    missing = []
+    seen: set[str] = set()
+    for word in re.split("[,，]", trigger_words):
+        word = word.strip()
+        if not word or word in seen:
+            continue
+        seen.add(word)
+        if not re.search(rf"(?<!\w){re.escape(word)}(?!\w)", prompt):
+            missing.append(word)
+    if not missing:
+        return prompt
+    return ", ".join([*missing, prompt] if prompt else missing)
+
+
 def apply_slots(
     wf: dict,
     slots: dict[str, Any],
@@ -1483,6 +1520,16 @@ def apply_slots(
                 )
 
     prompt = values.get("prompt")
+    trigger_words = values.get("trigger_words")
+    trigger_slot = slots.get("trigger_words")
+    if trigger_slot:
+        node = wf.get(str(trigger_slot["node"])) or {}
+        field = trigger_slot.get("field") or infer_field(node, "trigger_words")
+        if field not in (node.get("inputs") or {}):
+            trigger_slot = None
+    if prompt is not None and trigger_words and not trigger_slot:
+        prompt = _prepend_trigger_words(str(prompt), str(trigger_words))
+
     artist_value = values.get("artist")
     if prompt is not None and artist_value and not slots.get("artist"):
         merged_prompt, merged = _merge_artist_into_prompt(str(prompt), str(artist_value))
@@ -1514,12 +1561,13 @@ def apply_slots(
             field = (spec or {}).get("field") or infer_field(node, "source_image")
             node.setdefault("inputs", {})[field] = str(filename)
 
-    for role in ("artist", "trigger_words"):
-        val = values.get(role)
-        if val is not None and slots.get(role):
-            _write_text(wf, slots[role], str(val), role=role)
-            if role == "artist":
-                _sync_danbooru_text(wf, str(val))
+    if artist_value is not None and slots.get("artist"):
+        spec = slots["artist"]
+        if values.get("artist_mode") in {"append", "replace"}:
+            spec = {**spec, "mode": values["artist_mode"]}
+        _write_text(wf, spec, str(artist_value), role="artist")
+    if trigger_words is not None and trigger_slot:
+        _write_text(wf, trigger_slot, str(trigger_words), role="trigger_words")
 
     for role in ("negative", "quality"):
         val = values.get(role)
@@ -1664,23 +1712,12 @@ def _write_text(wf: dict, spec: dict, text: str, *, role: str) -> None:
     mode = spec.get("mode") or ("append" if role in ("negative", "quality") else "replace")
     if mode == "append":
         existing = str(ins.get(field) or "").strip()
-        if existing and text and text not in existing:
-            sep = ", " if not existing.rstrip().endswith(",") else " "
-            ins[field] = f"{existing}{sep}{text}".strip()
-            return
-        if existing and not text:
+        if existing:
+            if text and text not in existing:
+                sep = " " if existing.endswith(",") else ", "
+                ins[field] = f"{existing}{sep}{text}"
             return
     ins[field] = text
-
-
-def _sync_danbooru_text(wf: dict, artist_text: str) -> None:
-    for node in wf.values():
-        if not isinstance(node, dict) or node.get("class_type") != "DanbooruText":
-            continue
-        t = str((node.get("inputs") or {}).get("text", ""))
-        if "@" in t:
-            node.setdefault("inputs", {})["text"] = artist_text
-            return
 
 
 def _apply_sampler(

@@ -75,8 +75,11 @@ def _lora_info_summary(info: dict, detailed: bool = False) -> list[str]:
     tips = _usage_tips_text(info.get("usage_tips"))
     if tips:
         lines.append("使用建议: " + tips)
-    if info.get("trigger_words"):
-        lines.append("触发词: " + ", ".join(str(x) for x in info["trigger_words"][:12]))
+    triggers = info.get("trusted_trigger_words", info.get("trigger_words"))
+    if triggers:
+        lines.append("触发词: " + ", ".join(str(x) for x in triggers[:12]))
+    elif detailed and info.get("trigger_words"):
+        lines.append("标签推测（仅供参考）: " + ", ".join(str(x) for x in info["trigger_words"][:12]))
     if detailed and info.get("notes"):
         lines.append("备注: " + str(info["notes"]))
     return lines
@@ -153,7 +156,9 @@ def _resource_page(client, resources, kind, query="", family="", limit=5, offset
     if offset + limit < len(matches):
         lines.append(f"next_offset={offset + limit}；可进一步用 query 缩小范围。")
     if not shown:
-        lines.append("无匹配项；检查家族/关键词，或用 model_family=unknown 查看未识别资源并配置归类规则。")
+        lines.append("无匹配项；可换成单个已核实的名称关键词或完整文件名再查。")
+        if canonical_family(family) == "unknown":
+            lines.append("没有符合该关键词的未分类资源。")
         if kind == "lora" and not family:
             lines.append("按 LoRA 用途、类别或标签查询时，请同时填写生图工作流的 model_family。")
     if include_unknown or canonical_family(family) == "unknown" or any(
@@ -226,16 +231,19 @@ def _all_resource_search(client, resources, query, family="", limit=5, offset=0,
     return "\n".join(lines)
 
 
-async def _local_model_info(client: ComfyUIClient, name: str, kind: str) -> str:
+async def _local_model_info(client: ComfyUIClient, name: str, kind: str, cached_lora: dict | None = None) -> str:
     """本地模型元数据：LoRA Manager sidecar 优先，回退 safetensors 头部。"""
     # LoRA Manager 保存的 sidecar/Civitai 信息比 safetensors 头部更完整，
     # 尤其是 style/character 分类、用途说明和推荐权重。
     manager_meta = await client.get_lora_manager_metadata(name) if kind == "lora" else None
-    manager_info = ComfyUIClient.normalize_lora_metadata(manager_meta)
-    if manager_info:
-        lines = [f"【LoRA Manager】{name}"]
-        lines.extend(_lora_info_summary(manager_info, detailed=True))
-        return "\n".join(lines)
+    manager_info = ComfyUIClient.normalize_lora_metadata(manager_meta, fallback=cached_lora)
+    if cached_lora and cached_lora.get("trusted_trigger_words"):
+        manager_info["trusted_trigger_words"] = cached_lora["trusted_trigger_words"]
+    summary = _lora_info_summary(manager_info, detailed=True)
+    if summary:
+        if not any(line.startswith("触发词:") for line in summary):
+            summary.append("当前无已确认触发词，可省略并继续使用此 LoRA。")
+        return "\n".join([f"【LoRA 元数据】{name}", *summary])
 
     meta = await client.get_model_metadata(
         name, folders=["loras"] if kind == "lora" else ["checkpoints", "diffusion_models", "unet"]
@@ -258,9 +266,10 @@ async def _local_model_info(client: ComfyUIClient, name: str, kind: str) -> str:
         parts.append(f"作者: {author}")
     if tags:
         parts.append(f"标签: {tags}")
-    triggers, _source = ComfyUIClient._extract_trigger_words(meta)
+    triggers, source = ComfyUIClient._extract_trigger_words(meta)
     if triggers:
-        parts.append(f"触发词: {', '.join(triggers)}")
+        label = "标签推测（仅供参考）" if source in {"tag_frequency", "dataset"} else "触发词"
+        parts.append(f"{label}: {', '.join(triggers)}")
     elif not title and not author and not tags:
         # 有元数据但都是技术字段：给个头部键名摘要
         keys = [k for k in meta if not k.startswith("ss_")]
@@ -712,11 +721,11 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
     name: str = "comfyui_lookup"
     description: str = (
         "查询角色/画师规范词、作品系列、本机底模/LoRA/CLIP/VAE/Embedding及已保存配方。"
-        "model/lora 的 query 可跨家族按名称搜索；按用途挑选 LoRA 时填写生图家族，"
+        "model/lora 可用单个名称关键词搜索；查角色 LoRA 时直接复制角色结果的名称关键词，不拼接中英文名。按用途挑选 LoRA 时填写生图家族，"
         "结果包含用途、推荐权重和已知触发词。选用文件名与家族须匹配生图工作流。"
         "model_info 按文件名取单个本地模型的完整元数据（标题/作者/标签/触发词/使用建议），civitai 在线记录用 comfyui_civitai_search。"
-        "character 默认支持中文名与有来源的外观参考；artist 触发词写进 artist。"
-        "detail=true 展开资源元数据、配方参数，或取样统计角色/画师作品 tag；source 可选 danbooru/gelbooru/animadex。"
+        "看到已命名角色，先用 type=character、query=用户原文查身份和外观，例如 query=爱丽速子；无需自行翻译。外观缺失时不要猜。画师按查询返回的画师词原样写入 artist。"
+        "作品取样使用 type=character_posts；detail=true 可展开资源或取样画师作品。source=auto 优先使用角色索引或画师目录。"
         "recipe 按名称、用途或家族查已有配方，适合选用现成方案；查询不会修改配方。"
         "copyright 查询 AnimaDex 作品系列，page 指定页码。"
         "all 查询各类资源摘要或跨类别搜索；folder 按指定 ComfyUI 目录精确查找。"
@@ -727,14 +736,14 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         "properties": {
             "type": {
                 "type": "string",
-                "enum": ["character", "artist", "copyright", "model", "lora",
+                "enum": ["character", "character_posts", "artist", "copyright", "model", "lora",
                          "clip", "vae", "embedding", "all", "folder", "recipe",
                          "model_info"],
                 "description": "查询对象；all=资源摘要/跨类别搜索，folder=指定目录，recipe=只读配方目录，model_info=单个本地模型元数据",
             },
             "query": {
                 "type": "string",
-                "description": "名称或用途关键词；角色/画师/作品系列/model_info 必填，资源浏览可省略",
+                "description": "角色查外观时传用户说的原名，不翻译也不补作品；画师传用户给的名字。其他查询传资源名或用途关键词。",
             },
             "types": {
                 "type": "string",
@@ -750,7 +759,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                 "type": "string", "enum": ["auto", "danbooru", "gelbooru", "animadex"],
                 "description": "角色/画师来源；默认 auto，copyright 使用 animadex",
             },
-            "detail": {"type": "boolean", "description": "展开资源元数据、配方参数，或附带角色/画师作品 tag 统计，默认 false"},
+            "detail": {"type": "boolean", "description": "展开资源元数据或配方；角色外观用 type=character 的默认参数，作品取样用 type=character_posts。"},
             "sample_limit": {"type": "integer", "minimum": 1, "maximum": 50,
                              "description": "详细查询的作品取样数，默认 30"},
             "page": {"type": "integer", "minimum": 1, "description": "AnimaDex 页码，默认 1"},
@@ -769,10 +778,12 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         if self.client is None:
             return "查询失败：ComfyUI 未配置。"
         refresh = _as_bool(kwargs.get("refresh"))
-        if kind == "model" and not refresh:
-            resources = await self.client.generation_resources()
-        else:
+        if refresh or kind == "embedding":
             resources, _ = await self.client.list_resources(force_refresh=refresh)
+        elif not query and (kind in {"lora", "all"} or (kind == "folder" and kwargs.get("folder") == "loras")):
+            resources = await self.client.catalog_resources()
+        else:
+            resources = await self.client.generation_resources()
         family = str(kwargs.get("model_family") or "").strip()
         limit = kwargs.get("limit", 5)
         offset = kwargs.get("offset", 0)
@@ -792,6 +803,21 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                 return _resource_page(self.client, resources, folder_kind, query, family,
                                       limit, offset, include_unknown, detailed)
             return self._file_page(folder, names, query, limit, offset)
+        if kind in {"lora", "all"} and query and not refresh:
+            # 文件名搜索只补全当前页；按用途搜索才读取本机目录元数据。
+            matches = filename_matches(resources.get("lora_name") or [], query)
+            named = [name for name, match, _ in matches if match != "near"]
+            if named:
+                start = page_number(offset)
+                stop = start + max(1, page_number(limit, 5, 10))
+                candidates = _resource_matches(self.client, resources, "lora", query, family, include_unknown=True)
+                page = [name for name, _, _ in candidates if name in named][start:stop]
+                if not page and not candidates:
+                    page = named[start:stop]
+                if page:
+                    resources = await self.client.selected_lora_metadata(resources, page, require_trusted=True, allow_online=False)
+            else:
+                resources = (await self.client.list_resources())[0] if detailed else await self.client.catalog_resources()
         if kind in {"model", "lora"}:
             return _resource_page(self.client, resources, kind, query, family,
                                   limit, offset, include_unknown, detailed)
@@ -821,23 +847,36 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             return "查询失败：ComfyUI 未配置。"
         if not query:
             return "查询失败：type=model_info 需要 query 指定模型文件名。"
-        resources, _ = await self.client.list_resources()
+        resources = await self.client.generation_resources()
         requested = str(kwargs.get("types") or "").casefold()
         kinds = ["lora"] if requested == "lora" else ["model"] if requested == "checkpoint" else ["lora", "model"]
         family = str(kwargs.get("model_family") or "")
-        matches = []
-        for kind in kinds:
-            names = resources.get("lora_name" if kind == "lora" else "unet_name") or []
-            if family:
-                names = filter_family(names, metadata_for(resources, kind), family,
-                                      getattr(self.client, "resource_family_rules", []), kind)
-            matches.extend((kind, n) for n in _match_resource(names, query))
+        matches = [
+            (kind, name)
+            for kind in kinds
+            for name in _match_resource(
+                resources.get("lora_name" if kind == "lora" else "unet_name") or [], query
+            )
+        ]
+        if any(kind == "lora" for kind, _ in matches):
+            resources = await self.client.selected_lora_metadata(
+                resources, [name for kind, name in matches if kind == "lora"],
+                require_trusted=True, allow_online=False
+            )
+        rules = getattr(self.client, "resource_family_rules", [])
+        if family:
+            matches = [
+                (kind, name) for kind, name in matches
+                if resource_family(name, metadata_for(resources, kind).get(name), rules, kind)[0]
+                == canonical_family(family)
+            ]
         if len(matches) != 1:
             return "未找到唯一匹配模型；请指定 types、model_family 和含目录的完整文件名，或用 type=model/lora 浏览。"
         kind, filename = matches[0]
-        found, evidence = resource_family(filename, metadata_for(resources, kind).get(filename),
-                                           getattr(self.client, "resource_family_rules", []), kind)
-        detail = await _local_model_info(self.client, filename, kind)
+        found, evidence = resource_family(filename, metadata_for(resources, kind).get(filename), rules, kind)
+        detail = await _local_model_info(
+            self.client, filename, kind, metadata_for(resources, kind).get(filename) if kind == "lora" else None
+        )
         return f"家族={found or 'unknown'}（{evidence}）\n{detail}"
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
@@ -849,37 +888,41 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             return lookup_recipes(self.store, query, kwargs)
         if kind in {"model", "lora", "clip", "vae", "embedding", "all", "folder"}:
             return await self._resources(kind, query, kwargs)
+        posts_only = kind == "character_posts"
+        if posts_only:
+            kind = "character"
         if kind not in {"character", "artist", "copyright"}:
             return "查询失败：请从 type 的可用类型中选择查询对象。"
         if not query:
             return "查询角色/画师/作品系列时 query 必填。"
         source = str(kwargs.get("source") or "auto").strip().lower()
-        detail = _as_bool(kwargs.get("detail"))
+        detail = posts_only or _as_bool(kwargs.get("detail"))
         if source not in {"auto", "danbooru", "gelbooru", "animadex"}:
             return "查询失败：source 仅支持 auto/danbooru/gelbooru/animadex。"
+        if posts_only and source == "animadex":
+            return "作品取样支持 source=auto/danbooru/gelbooru。"
         if source == "animadex" or kind == "copyright":
             if kind == "copyright" and source not in {"auto", "animadex"}:
                 return "作品系列查询请使用 source=animadex。"
             return await lookup_animadex(self.animadex, kind, query, kwargs.get("page", 1))
         if source == "auto" and kind == "character":
-            if not detail:
-                if self.character_lookup is not None:
-                    limit = max(1, page_number(kwargs.get("limit"), 5, 8))
-                    return format_character_result(await self.character_lookup.lookup(query, limit))
-                if self.animadex is not None:
-                    return await lookup_animadex(self.animadex, kind, query, kwargs.get("page", 1))
-            elif self.character_lookup is not None and any(ord(c) > 127 for c in query):
+            if self.character_lookup is not None:
                 limit = max(1, page_number(kwargs.get("limit"), 5, 8))
-                resolved = await self.character_lookup.lookup(query, limit)
-                if resolved.get("exact") and resolved.get("total") == 1 and resolved.get("matches"):
-                    query = resolved["matches"][0]["tag"]
-                elif resolved.get("matches"):
-                    return (
-                        format_character_result(resolved)
-                        + "\n提示：请用以上英文角色 tag 重新查询（detail=true）以统计作品常用标签。"
-                    )
+                resolved = await self.character_lookup.lookup(query, limit, include_appearance=not posts_only)
+                identity = format_character_result(resolved)
+                matches = resolved.get("matches") or []
+                if not detail or not (resolved.get("exact") and resolved.get("total") == 1 and matches):
+                    return identity
+                sample = await lookup_booru(
+                    self.danbooru, None, kind, matches[0]["tag"], source="danbooru",
+                    detail=True, sample_limit=kwargs.get("sample_limit", 30),
+                )
+                return sample if posts_only else f"{identity}\n\n{sample}"
+            if not detail and self.animadex is not None:
+                return await lookup_animadex(self.animadex, kind, query, kwargs.get("page", 1))
         return await lookup_booru(
             self.danbooru, self.gelbooru, kind, query,
             source="danbooru" if source == "auto" else source,
             detail=detail, sample_limit=kwargs.get("sample_limit", 30),
+            artist_gallery=self.animadex.gallery_artist if source == "auto" and kind == "artist" and self.animadex else None,
         )

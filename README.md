@@ -243,7 +243,7 @@ LoRA 名称可跨家族查询；按分类、标签和用途关键词挑选 LoRA 
 
 `comfyui_draw` 与 `comfyui_recipe` 的 `lora` 使用对象数组，例如 `[{"name":"style.safetensors","strength":0.6}]`；文件名要替换成查询结果。传入数组会覆盖工作流映射的可选 LoRA 槽位；独立加速 LoRA 保持工作流原值。省略时沿用可选 LoRA 原值，传空数组关闭映射槽位。旧版字符串输入仍由运行时解析。
 
-使用 LoRA 时应一并携带查询返回或用户提供的已知触发词，保留原词格式，无需用户再次提出。沿用工作流内置 LoRA 时也应遵守此规则，不能假设加载 LoRA 就会自动补词。有独立触发词映射时填写 `trigger_words`，没有时写入实际读取的 `prompt`；已有生效触发词不重复添加。保存含 LoRA 的配方时一并保存已知触发词；使用 `comfyui_recipe_draw` 时若已知触发词缺失，将其补入本次 `prompt`。查询仍未提供触发词时不编造，可省略并继续使用 LoRA。插件的绘图工具仍由调用方显式填写触发词；工作台选 LoRA 后自动填充文本框的行为保持不变。
+使用 LoRA 时应一并携带查询返回或用户提供的已知触发词，保留原词格式，无需用户再次提出。沿用工作流内置 LoRA 时也应遵守此规则，不能假设加载 LoRA 就会自动补词。已知触发词可填入 `trigger_words`。工作流有独立映射时写入对应节点，没有可用映射时将正文缺少的词加到正向提示词开头。保存含 LoRA 的配方时一并保存已知触发词；使用 `comfyui_recipe_draw` 时若已知触发词缺失，将其补入本次 `prompt`。查询仍未提供触发词时不编造，可省略并继续使用 LoRA。插件的绘图工具仍由调用方显式填写触发词；工作台选 LoRA 后自动填充文本框的行为保持不变。
 
 ## 🖥️ WebUI：Workflow Studio
 
@@ -282,9 +282,21 @@ comfyui_lookup(type="character", query="伊蕾娜")
 comfyui_lookup(type="character", query="elysia_(honkai_impact)")
 ```
 
-角色查询先使用本地名字索引和配置别名定位规范 tag，再对唯一精确匹配查询 [AnimaDex](https://github.com/zetaneko/AnimaDex) 的结构化角色样例标签。不需要额外 MCP 服务，不拉取图片或帖子样本，不调用 LLM 翻译名字。同名、不同版本或部分匹配返回候选；眼色和发色有多个参考值时分列候选，按版本选用。
+角色查询先使用本地名字索引和配置别名定位规范 tag，再对唯一精确匹配查询 [AnimaDex](https://github.com/zetaneko/AnimaDex) 的结构化角色样例标签。查询时原样传用户说的角色名。遇到同名、变体或部分匹配时先核对候选，外观缺失时只使用已确认的身份。作品取样用 `type=character_posts`；原有的 `type=character, detail=true` 会在身份和外观之后附上取样结果。
 
-首次查询下载约 1 MB 的名字 JSON，来自 [Jannchie/danbooru-tag-index](https://github.com/Jannchie/danbooru-tag-index) 的 Wiki 别名选取、人工校订与错误译名排除列表。名字选取包含 LLM 辅助，覆盖有限，不能当作完整官方角色名库。网络兜底使用 Danbooru 角色 tag / Wiki 别名元数据；外观参考来自 AnimaDex 样例，可能含默认服饰。所有结果标明来源。
+#### 生图工具的职责边界
+
+| 环节 | 负责的事 |
+| --- | --- |
+| 角色身份和外观 | `comfyui_lookup(type="character", query="爱丽速子")` 返回角色 tag、作品和有来源的外观。名字索引、外观参考及作品取样可各自更新。 |
+| 画师 | `type=artist` 核对规范名或别名，返回可直接使用的画师词。默认查 AnimaDex 画师目录，再尝试 Booru。 |
+| 本地 LoRA | `type=lora` 先按文件名查本地目录，直接命中时按当前页读本机元数据。按类别或用途搜索可用本机目录元数据。需要在线记录时单独调用 `comfyui_civitai_search`。 |
+| 生图意图 | 调用方根据查到的资料组织正向提示词，分别传 `artist`、`lora`、`trigger_words`。额外叠加画师传 `artist_mode="append"`，明确替换传 `"replace"`。 |
+| 工作流写入 | 通过各工作流的节点档案落地，档案优先于自动识别。缺少独立画师或触发词输入时，合并到正向提示词；没有映射的风格节点不会被一起改写。 |
+
+工作流和配方都可替换，角色或画师数据源的变动无需改节点映射。导入工作流后核对正向文本、画师和触发词三项，新自动识别的画师槽位默认追加。先前存过错误映射的档案需要在工作台重新确认，已有手工档案仍优先。
+
+首次查询下载约 1 MB 的名字 JSON。单个文件请求失败时尝试同一数据集的 CDN 地址，仍失败时保留旧索引。数据来自 [Jannchie/danbooru-tag-index](https://github.com/Jannchie/danbooru-tag-index) 的 Wiki 别名选取、人工校订与错误译名排除列表。名字选取包含 LLM 辅助，覆盖有限，不能当作完整官方角色名库。网络兜底使用 Danbooru 角色 tag / Wiki 别名元数据；外观参考来自 AnimaDex 样例，可能含默认服饰。所有结果标明来源。
 
 - `character_aliases`：可编辑别名到规范 tag 的映射，支持填写自定义外观 tag；同名可配置多行，配置优先于社区索引。
 - `character_names_file`：可指定本地 JSON 替代下载。支持 `{"hatsune_miku":{"zh_hans":"初音未来","ja":"初音ミク"}}`，或 `[{"tag":"hatsune_miku","names":["初音未来"],"appearance_tags":["aqua_hair","twintails"]}]`。

@@ -37,6 +37,33 @@ class ArtistMergeTest(unittest.TestCase):
         self.assertEqual(wf["1"]["inputs"]["prompt"], "1girl, seaside")
         self.assertEqual(wf["2"]["inputs"]["prompt"], "(@ask (askzy):1.2)")
 
+    def test_titled_artist_is_independent_of_trigger_text(self):
+        from comfyflow.workflows.slots import _find_prompt_roles
+
+        def text_node(title, prompt=""):
+            return {"class_type": "CR Prompt Text", "_meta": {"title": title},
+                    "inputs": {"prompt": prompt}}
+
+        wf = {
+            "1": text_node("简单描述提示词"),
+            "2": text_node("画师串"),
+            "3": text_node("触发词", "@fixed-lora"),
+            "4": {"class_type": "JoinStringMulti", "inputs": {
+                "string_1": ["2", 0], "string_2": ["1", 0], "string_3": ["3", 0],
+            }},
+            "5": {"class_type": "DanbooruText", "inputs": {"text": "@unrelated"}},
+        }
+        roles = _find_prompt_roles(wf)
+        self.assertEqual((roles["main"], roles["artist"], roles["triggers"]), ("1", "2", "3"))
+        slots = {"prompt": {"node": "1"}, "artist": {"node": "2"}, "trigger_words": {"node": "3"}}
+        wf["2"]["inputs"]["prompt"] = "@wlop"
+        values = {"prompt": "1girl, seaside", "artist": "@ask (askzy)", "artist_mode": "append"}
+        apply_slots(wf, slots, values)
+        apply_slots(wf, slots, values)
+        self.assertEqual(wf["2"]["inputs"]["prompt"], "@wlop, @ask (askzy)")
+        self.assertEqual(wf["3"]["inputs"]["prompt"], "@fixed-lora")
+        self.assertEqual(wf["5"]["inputs"]["text"], "@unrelated")
+
     def test_empty_artist_leaves_prompt(self):
         wf = wf_with_text()
         apply_slots(wf, {"prompt": {"node": "1", "field": "text"}}, {"prompt": "1girl", "artist": ""})
