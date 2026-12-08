@@ -7,9 +7,11 @@
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
@@ -1552,6 +1554,22 @@ def test_template_management() -> None:
         names = [t["name"] for t in b2.list_templates()]
         assert "mini" in names
         b2.delete_template("mini")
+        root = Path(td)
+        legacy = root / "anima-workflow-v3.json"
+        legacy.write_text(json.dumps(wf), encoding="utf-8")
+        assert [row["name"] for row in b2.list_templates()] == ["anima-v3"]
+        updated = {**wf, "999": {"class_type": "LoadImage", "inputs": {"image": "updated.png"}}}
+        assert b2.save_template("anima-v3", updated) == legacy
+        assert not (root / "anima-v3.json").exists()
+        assert b2.load_template("anima-v3") == updated
+        b2.delete_template("anima-v3")
+        assert not legacy.exists()
+        named = root / "旧工作流 (1).json"
+        named.write_text(json.dumps(wf), encoding="utf-8")
+        assert b2.list_templates()[0]["name"] == named.stem
+        assert b2.save_template(named.stem, updated) == named
+        b2.delete_template(named.stem)
+        assert b2.list_templates() == []
     print("  template management OK")
 
 
@@ -1573,8 +1591,7 @@ def test_graph_workflow_validation() -> None:
     assert validate_ui_snapshot(ui, wf) is ui
     with tempfile.TemporaryDirectory() as td:
         builder = WorkflowBuilder(plugin_dir=PLUGIN, custom_dir=Path(td))
-        builder.save_template("standard", wf)
-        builder.save_ui_template("standard", ui)
+        path = builder.save_template("standard", wf, ui=ui)
         loaded = builder.load_template("standard")
         assert set(loaded) == {"445", "446", "447"}
         profiles = WorkflowProfileStore(Path(td) / "profiles")
@@ -1583,7 +1600,22 @@ def test_graph_workflow_validation() -> None:
         assert loaded["447"]["inputs"]["text"] == "new prompt"
         assert set(loaded) == {"445", "446", "447"}
         assert builder.load_ui_template("standard") == ui
+        changed = json.loads(json.dumps(wf))
+        changed["446"]["inputs"].clear()
+        modified = path.stat().st_mtime_ns
+        path.write_text(json.dumps(changed), encoding="utf-8-sig")
+        os.utime(path, ns=(modified, modified))
+        assert builder.load_template("standard") == changed
+        assert builder.load_ui_template("standard") is None
+
+        # 旧副本即使有更新的时间戳，也不能覆盖当前工作流。
+        snapshot = path.parent / "_ui" / path.name
+        snapshot.write_text(json.dumps(ui), encoding="utf-8")
+        os.utime(snapshot, ns=(modified + 1_000_000, modified + 1_000_000))
+        assert builder.load_ui_template("standard") is None
         builder.delete_template("standard")
+        assert not snapshot.exists()
+
         assert builder.load_ui_template("standard") is None
     invalid = json.loads(json.dumps(wf))
     invalid["446"]["inputs"]["images"] = ["445", 1]
@@ -1638,7 +1670,9 @@ def test_graph_webapi_submission() -> None:
         old_body, old_json, old_query = webapi_module._body, webapi_module._json, webapi_module._query
         webapi_module._body = fake_body
         webapi_module._json = lambda data, status=200: {**data, "_status": status}
-        webapi_module._query = lambda key, default="": "graph-pid" if key == "pid" else default
+        webapi_module._query = lambda key, default="": (
+            "graph-pid" if key == "pid" else body.get(key, default)
+        )
         try:
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -1649,6 +1683,7 @@ def test_graph_webapi_submission() -> None:
                 api = webapi_module.StudioApi(client, builder, store, root / "output", shared)
                 saved = await api.save_graph()
                 assert saved["ok"] and builder.load_ui_template("standard") == ui
+                assert (await api.get_workflow())["ui_workflow"] == ui
                 submitted = await api.run_graph()
                 assert submitted["prompt_id"] == "graph-pid"
                 assert client.submitted == [(wf, ui)]
@@ -1657,6 +1692,42 @@ def test_graph_webapi_submission() -> None:
                 assert result["done"] and result["data_url"].startswith("data:image/png;base64,")
                 history = store.list_history(1)[0]
                 assert history["entry"] == "graph" and history["workflow"] == "standard"
+                legacy = builder.custom_dir() / "anima-workflow-v3.json"
+                legacy.write_text(json.dumps(wf), encoding="utf-8")
+                body["name"] = "anima-v3"
+                assert (await api.save_graph())["ok"]
+                assert not (legacy.parent / "anima-v3.json").exists()
+                assert (await api.get_workflow())["workflow"] == wf
+                api.families = ModelFamilyRegistry([{"name": "test", "workflow": legacy.stem}])
+                assert (await api.delete_workflow())["used_by"] == ["模型家族:test"]
+                api.families = None
+                assert (await api.delete_workflow())["ok"]
+                assert not legacy.exists()
+                assert not (legacy.parent / "_ui" / legacy.name).exists()
+                assert not (await api.get_workflow())["ok"]
+
+                assert (await api.save_graph())["ok"]
+                path = builder.resolve_workflow_path(body["name"])
+                snapshot = path.parent / "_ui" / path.name
+                real_unlink = Path.unlink
+
+                def deny_unlink(locked_path):
+                    def unlink(target, *args, **kwargs):
+                        if target == locked_path:
+                            raise PermissionError(f"文件被占用: {target}")
+                        return real_unlink(target, *args, **kwargs)
+
+                    return patch.object(Path, "unlink", unlink)
+
+                with deny_unlink(path):
+                    assert not (await api.delete_workflow())["ok"]
+                assert path.exists() and snapshot.exists()
+
+                with deny_unlink(snapshot):
+                    assert (await api.delete_workflow())["ok"]
+                assert snapshot.exists() and not path.exists()
+                assert all(row["name"] != body["name"] for row in (await api.list_workflows())["templates"])
+                assert not (await api.get_workflow())["ok"]
         finally:
             webapi_module._body, webapi_module._json, webapi_module._query = old_body, old_json, old_query
 

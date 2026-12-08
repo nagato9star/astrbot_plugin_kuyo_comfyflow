@@ -213,7 +213,7 @@ class StudioApi:
             "name": name,
             "source": self.builder.source_of(self.builder.resolve_workflow_path(name)) or "custom",
             "workflow": wf,
-            "ui_workflow": self.builder.load_ui_template(name),
+            "ui_workflow": self.builder.load_ui_template(name, wf),
             "nodes": list_nodes(wf),
             "detected_slots": detected,
             "profile_slots": selected,
@@ -231,7 +231,7 @@ class StudioApi:
             return _json({"ok": False, "error": "缺少 name 参数"})
         try:
             wf = self.builder.load_template(name)
-        except FileNotFoundError as e:
+        except (OSError, ValueError) as e:
             return _json({"ok": False, "error": str(e)})
         return _json(self._workflow_payload(name, wf))
 
@@ -269,12 +269,8 @@ class StudioApi:
         except ValueError as e:
             return _json({"ok": False, "error": str(e)})
         try:
-            self.builder.save_template(name, wf)
-            if is_ui_workflow(raw):
-                self.builder.save_ui_template(name, raw)
-            else:
-                self.builder.delete_ui_template(name)
-        except ValueError as e:
+            self.builder.save_template(name, wf, ui=raw if is_ui_workflow(raw) else None)
+        except (OSError, ValueError) as e:
             return _json({"ok": False, "error": str(e)})
         payload = self._workflow_payload(name, wf)
         if self.profiles is not None:
@@ -287,9 +283,8 @@ class StudioApi:
         try:
             wf = validate_api_workflow(body.get("workflow"))
             ui = validate_ui_snapshot(body.get("ui_workflow"), wf)
-            self.builder.save_template(name, wf)
-            self.builder.save_ui_template(name, ui)
-        except ValueError as e:
+            self.builder.save_template(name, wf, ui=ui)
+        except (OSError, ValueError) as e:
             return _json({"ok": False, "error": str(e)}, 400)
         if self.profiles is not None:
             self.profiles.ensure(name, wf)
@@ -335,12 +330,8 @@ class StudioApi:
             if is_ui_workflow(raw_workflow) and not object_info:
                 return _json({"ok": False, "error": "无法从远端获取节点定义以解析历史工作流"}, 503)
             wf = normalize_workflow(raw_workflow, object_info)
-            self.builder.save_template(name, wf)
-            if is_ui_workflow(raw_workflow):
-                self.builder.save_ui_template(name, raw_workflow)
-            else:
-                self.builder.delete_ui_template(name)
-        except ValueError as e:
+            self.builder.save_template(name, wf, ui=raw_workflow if is_ui_workflow(raw_workflow) else None)
+        except (OSError, ValueError) as e:
             return _json({"ok": False, "error": str(e)})
         if self.profiles is not None:
             self.profiles.ensure(name, wf)
@@ -364,20 +355,26 @@ class StudioApi:
         name = str(body.get("name") or "").strip()
         if not name:
             return _json({"ok": False, "error": "缺少 name"})
-        # 引用完整性：生图家族、编辑路由或旧配方仍引用时拒绝删除。
-        refs = self.store.used_templates().get(name) or []
-        family_refs = (
-            self.families.workflow_references().get(name) or []
-            if self.families is not None
-            else []
-        )
-        refs.extend(f"模型家族:{family}" for family in family_refs)
-        edit_refs = (
-            self.edit_workflows.workflow_references().get(name) or []
-            if self.edit_workflows is not None
-            else []
-        )
-        refs.extend(f"编辑路由:{route}" for route in edit_refs)
+        try:
+            path = self.builder.resolve_workflow_path(name)
+        except (OSError, ValueError) as e:
+            return _json({"ok": False, "error": str(e)})
+        # 旧文件名和注册别名可能指向同一文件，按实际路径保护引用。
+        def references(rows: dict[str, list[str]], prefix: str = "") -> list[str]:
+            matches = []
+            for workflow, labels in rows.items():
+                try:
+                    if self.builder.resolve_workflow_path(workflow) == path:
+                        matches.extend(f"{prefix}{label}" for label in labels)
+                except (OSError, ValueError):
+                    continue
+            return matches
+
+        refs = references(self.store.used_templates())
+        if self.families is not None:
+            refs.extend(references(self.families.workflow_references(), "模型家族:"))
+        if self.edit_workflows is not None:
+            refs.extend(references(self.edit_workflows.workflow_references(), "编辑路由:"))
         if refs:
             return _json(
                 {
@@ -388,7 +385,7 @@ class StudioApi:
             )
         try:
             self.builder.delete_template(name)
-        except ValueError as e:
+        except (OSError, ValueError) as e:
             return _json({"ok": False, "error": str(e)})
         if self.profiles is not None:
             self.profiles.delete(name)

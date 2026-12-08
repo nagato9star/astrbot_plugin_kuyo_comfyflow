@@ -65,6 +65,19 @@ button.primary:hover { background: var(--accent-hover); border-color: var(--acce
 button.danger { color: var(--danger); }
 button.danger:hover { background: rgba(239, 68, 68, 0.12); }
 .file-btn input { display: none; }
+#action-dialog {
+  inset: 0;
+  margin: auto;
+  max-width: min(420px, calc(100% - 32px));
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+}
+#action-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+#action-dialog-message { margin-bottom: 12px; line-height: 1.5; }
+#action-dialog .row-actions { justify-content: flex-end; }
 #topbar button, #topbar .file-btn { background: transparent; border-color: transparent; color: var(--dim); }
 #topbar button:hover, #topbar .file-btn:hover { background: var(--surface-hover); color: var(--text); }
 #layout {
@@ -128,7 +141,8 @@ h3 { font-size: 12px; font-weight: 600; color: var(--dim); margin: 18px 0 8px; }
   color: var(--dim);
   display: none;
 }
-.pick-list li:hover .wf-del { display: block; }
+.pick-list li:hover .wf-del, #wf-list .wf-del { display: block; }
+#wf-list li:has(.wf-del) { padding-right: 32px; }
 .wf-del:hover { color: var(--danger); border-color: var(--danger); background: rgba(239, 68, 68, 0.12); }
 .wf-del.recipe-default {
   width: auto; height: 20px; padding: 0 6px; line-height: 18px; font-size: 11px;

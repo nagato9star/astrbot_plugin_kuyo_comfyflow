@@ -167,7 +167,6 @@ def check_editor_interactions(page):
     before = page.evaluate(
         "window.__calls.filter(x=>x.endpoint==='workflow/import').length"
     )
-    page.once("dialog", lambda dialog: dialog.accept())
     page.locator("#graph-import").set_input_files(
         {
             "name": "interaction-copy.json",
@@ -175,6 +174,7 @@ def check_editor_interactions(page):
             "buffer": json.dumps(snapshot["ui_workflow"]).encode(),
         }
     )
+    page.get_by_role("button", name="放弃修改", exact=True).click()
     page.wait_for_function(
         "n=>window.__calls.filter(x=>x.endpoint==='workflow/import').length>n", arg=before
     )
@@ -315,6 +315,10 @@ def check_coordinates(page):
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        super().end_headers()
+
     def log_message(self, *_args):
         pass
 
@@ -566,7 +570,99 @@ def main() -> None:
                 )
                 == submitted_count
             )
+            page.evaluate("""() => {
+              const bridge = window.AstrBotPluginPage;
+              const get = bridge.apiGet, post = bridge.apiPost;
+              let deleted = false;
+              bridge.apiGet = (endpoint, params) => {
+                if (endpoint === 'workflow') return {
+                  ok: true, name: 'mini', source: 'custom',
+                  workflow: {
+                    '20:1': {class_type: 'UnknownProducer', inputs: {value: 'updated'}},
+                    '21': {class_type: 'UnknownConsumer', inputs: {image: ['20:1', 0]}},
+                  },
+                };
+                if (endpoint === 'workflows' && deleted) return {ok: true, templates: []};
+                return get(endpoint, params);
+              };
+              bridge.apiPost = (endpoint, body) => {
+                if (endpoint !== 'workflow/delete') return post(endpoint, body);
+                deleted = body.name === 'mini';
+                return {ok: deleted};
+              };
+            }""")
+            if "graph-expanded" in (page.locator("#graph-editor-panel").get_attribute("class") or ""):
+                page.locator("#graph-expand").click()
+            page.locator("#wf-list li").first.click()
+            page.wait_for_function(
+                f"document.querySelector('#action-dialog').open || {EDITOR}.graph._nodes.length === 2"
+            )
+            discard = page.get_by_role("button", name="放弃修改", exact=True)
+            if discard.is_visible():
+                discard.click()
+            page.locator("#graph-status").get_by_text("2 个节点").wait_for()
+            rebuilt = exported(page)["workflow"]
+            assert rebuilt["22"]["inputs"]["value"] == "updated"
+            assert rebuilt["21"]["inputs"]["image"] == ["22", 0]
+            page.locator("#wf-list .wf-del").click()
+            page.get_by_role("button", name="删除", exact=True).click()
+            page.wait_for_function(
+                "document.querySelector('#graph-name').value === '' && !document.querySelector('#wf-list li')"
+            )
             assert not errors, errors
+            sandbox_page = browser.new_page(viewport={"width": 1440, "height": 900})
+            sandbox_page.on("pageerror", lambda error: errors.append(str(error)))
+            sandbox_page.add_init_script(init_script + """
+              const bridge = window.AstrBotPluginPage, get = bridge.apiGet, post = bridge.apiPost;
+              const workflows = window.__workflowFiles = { mini: window.__fixture };
+              bridge.apiGet = (endpoint, params) => {
+                if (endpoint === 'workflows') return {ok: true, templates: Object.entries(workflows)
+                  .map(([name, workflow]) => ({name, node_count: Object.keys(workflow).length}))};
+                if (endpoint === 'workflow') return {ok: true, name: params.name, workflow: workflows[params.name]};
+                return get(endpoint, params);
+              };
+              bridge.apiPost = (endpoint, body) => {
+                if (endpoint === 'workflow/delete') delete workflows[body.name];
+                return post(endpoint, body);
+              };
+            """)
+            sandbox_page.set_content(
+                '<iframe name="studio" sandbox="allow-scripts allow-forms allow-downloads" '
+                'style="width:100%;height:870px;border:0" '
+                f'src="http://127.0.0.1:{server.server_port}/index.html"></iframe>',
+                wait_until="domcontentloaded",
+            )
+            studio = sandbox_page.frame_locator("iframe")
+            studio.locator("#graph-status").get_by_text("10 个节点").wait_for()
+            frame = sandbox_page.frame(name="studio")
+            assert frame is not None
+            assert frame.evaluate("window.confirm('native prompt')") is False
+            frame.evaluate("""() => {
+              window.__workflowFiles.mini["2"].inputs.text = "external prompt";
+              window.__workflowFiles["external-new"] = {
+                "71": {class_type: "LoadImage", inputs: {image: "external.png"}},
+              };
+            }""")
+            studio.locator("#btn-refresh-workflows").click()
+            studio.locator("#wf-list").get_by_text("external-new", exact=True).wait_for()
+            frame.wait_for_function(f"{EDITOR}.graph.getNodeById(2)._apiInputs.text === 'external prompt'")
+            studio.locator("#wf-list").get_by_text("external-new", exact=True).click()
+            studio.locator("#graph-status").get_by_text("external-new · 1 个节点").wait_for()
+            delete = studio.get_by_role("button", name="删除「external-new」", exact=True)
+            assert delete.is_visible()
+            delete.click()
+            studio.get_by_role("button", name="取消", exact=True).click()
+            assert frame.evaluate("window.__calls.length") == 0
+            delete.click()
+            studio.get_by_role("button", name="删除", exact=True).click()
+            studio.locator("#wf-list").get_by_text("external-new", exact=True).wait_for(state="detached")
+            assert frame.evaluate("window.__calls.at(-1)") == {
+                "endpoint": "workflow/delete",
+                "body": {"name": "external-new"},
+            }
+            assert not errors, errors
+            sandbox_page.close()
+            print("sandboxed workflow refresh and delete OK", flush=True)
             for ratio in (1, 1.5, 2):
                 context = browser.new_context(
                     viewport={"width": 1440, "height": 900}, device_scale_factor=ratio
