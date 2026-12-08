@@ -553,6 +553,33 @@ async def trigger_and_snapshot(root):
         )
     finally:
         webapi._body, webapi._json = original_body, original_json
+    slots.pop("trigger_words")
+    profiles.save("mini", slots)
+    await draw.call(
+        context,
+        model_family="demo",
+        prompt="Agnes Tachyon in a laboratory",
+        lora="style",
+        trigger_words="agnes tachyon, lab_coat, lab_coat",
+        save_as="fallback",
+    )
+    assert client.submitted[-1]["2"]["inputs"]["text"] == "agnes tachyon, lab_coat, Agnes Tachyon in a laboratory"
+    await recipe.call(context, prompt="recipe prompt", recipe="fallback")
+    assert (
+        client.submitted[-1]["2"]["inputs"]["text"]
+        == "agnes tachyon, lab_coat, recipe prompt"
+    )
+
+    async def body_without_trigger_slot():
+        return {"recipe": "fallback", "prompt": "web prompt", "trigger_words": "explicit"}
+
+    webapi._body, webapi._json = body_without_trigger_slot, lambda data, *args, **kwargs: data
+    try:
+        result = await api.generate()
+        assert result["ok"] and client.submitted[-1]["2"]["inputs"]["text"] == "explicit, web prompt"
+    finally:
+        webapi._body, webapi._json = original_body, original_json
+
     await client.close()
     inferred = {"loras": [{"name": "guessed"}]}
     assert "trigger_words" not in fill_trigger_words(

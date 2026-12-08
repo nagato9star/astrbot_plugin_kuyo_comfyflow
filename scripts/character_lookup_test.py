@@ -37,9 +37,16 @@ def attach_client(service, handler):
 async def check_lookup(root):
     calls = []
 
+    mirror_for_rejections = []
+
     async def handler(request):
         calls.append(str(request.url))
         name = request.url.path.rsplit("/", 1)[-1]
+        if name == "zh_rejected.json":
+            mirror_for_rejections.append(request.url.host)
+            if request.url.host == "raw.githubusercontent.com":
+                return httpx.Response(503)
+
         if name == "character_official.json":
             return httpx.Response(200, json=OFFICIAL)
         if name == "character_manual.json":
@@ -73,22 +80,35 @@ async def check_lookup(root):
     )  # same normalized aliases must not duplicate a role
     assert first["matches"][0]["tag"] == "hatsune_miku"
     assert first["matches"][0]["appearance_tags"] == ["aqua hair", "twintails"]
-    assert first == second and len(calls) == 4, calls
+    assert first == second and len(calls) == 5, calls
     for _ in range(3):
         assert (await service.lookup("初音未来"))["matches"][0][
             "copyright"
         ] == "vocaloid"
-    assert len(calls) == 4
+    assert len(calls) == 5
     ambiguous = await service.lookup("小明", limit=1)
     assert ambiguous["total"] == 2 and len(ambiguous["matches"]) == 1
-    assert "候选" in format_character_result(ambiguous) and len(calls) == 4
+    assert "候选" in format_character_result(ambiguous) and len(calls) == 5
     assert service.exact.get("错误译名") is None
     assert service.exact["已校订译名"][0]["tag"] == "wrong_person"
     assert not (await service.lookup("hatsune"))["exact"]
     tool = ComfyuiLookupTool(character_lookup=service, animadex=FailingMcp())
+
+    class Samples(DanbooruClient):
+        async def search_character(self, query, limit):
+            assert (query, limit) == ("hatsune_miku", 2)
+            return {"character": query, "posts": [{"tag_string": "concert"}]}
+
+    tool.danbooru = Samples()
+    legacy = await tool.call(None, type="character", query="初音未来", detail=True, sample_limit=2)
+    assert mirror_for_rejections == ["raw.githubusercontent.com", "cdn.jsdelivr.net"]
+    assert "角色 tag: hatsune_miku" in legacy and "外观" in legacy and "concert(1)" in legacy
+    samples = await tool.call(None, type="character_posts", query="初音未来", sample_limit=2)
+    assert "concert(1)" in samples and "外观" not in samples
+
     result = await tool.call(None, type="character", query="初音未来")
     assert "角色 tag: hatsune_miku" in result and "外观参考 tag" in result
-    assert len(calls) == 4
+    assert len(calls) == 5
     await service.close()
 
     # Both identity and appearance remain available after restart without networking.

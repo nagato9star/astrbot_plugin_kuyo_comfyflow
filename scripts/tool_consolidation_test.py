@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+
 import smoke_test  # noqa: F401
 from comfyflow.clients.animadex import AnimaDexClient
 from comfyflow.clients.comfyui import ComfyUIClient
@@ -24,6 +26,7 @@ class Client(ComfyUIClient):
 
     def __init__(self):
         self.refreshes = []
+        self.selected_metadata = []
         self.folder_queries = []
         self.history_queries = []
         self.downloads = []
@@ -44,6 +47,13 @@ class Client(ComfyUIClient):
 
     async def generation_resources(self):
         return self.resources
+
+    async def catalog_resources(self):
+        return self.resources
+
+    async def selected_lora_metadata(self, resources, names, **kwargs):
+        self.selected_metadata.append((names, kwargs))
+        return resources
 
     async def list_resources(self, *, force_refresh=False):
         self.refreshes.append(force_refresh)
@@ -85,7 +95,7 @@ class Booru(DanbooruClient):
         self.calls.append(("artist", query, limit))
         if self.empty:
             return None
-        return {"artist": "artist_name", "aliases": ["别名"],
+        return {"artist": "artist_name", "aliases": ["别名", "画师"],
                 "posts": [{"tag_string": "watercolor sky"}, {"tag_string": "watercolor"}],
                 "url": "https://example.invalid/artist"}
 
@@ -106,7 +116,7 @@ class Gelbooru(GelbooruClient):
         self.calls.append(("artist", query, limit))
         if not limit:
             return None
-        return {"artist": "fallback_artist", "aliases": [],
+        return {"artist": "fallback_artist", "aliases": ["画师"],
                 "posts": [{"tags": "watercolor"}], "url": "https://example.invalid/gelbooru"}
 
     async def search_character(self, query, limit):
@@ -117,6 +127,7 @@ class Gelbooru(GelbooruClient):
 
 class Animadex(AnimaDexClient):
     def __init__(self):
+        super().__init__(gallery_url="")
         self.calls = []
 
     async def search_characters(self, query, page=1):
@@ -140,7 +151,10 @@ async def resources_and_sources():
     assert not client.refreshes
     await tool.call(None, type="model", refresh=True)
     assert client.refreshes[-1] is True
+    prior_refreshes = client.refreshes.copy()
     loras = await tool.call(None, type="lora", model_family="anima", query="style")
+    assert client.refreshes == prior_refreshes
+    assert client.selected_metadata == [(["Anima/style.safetensors"], {"require_trusted": True, "allow_online": False})]
     assert "style_trigger" in loras and "SDXL/style" not in loras
     for kind, name in (("clip", "clip_1"), ("vae", "vae.safetensors"),
                        ("embedding", "embedding.pt")):
@@ -176,6 +190,7 @@ async def resources_and_sources():
     artist = await tool.call(None, type="artist", query="画师")
     assert "@artist_name" in artist and "常用 tag" not in artist
     assert booru.calls[-1][2] == 0
+    assert "未找到画师" in await tool.call(None, type="artist", query="不匹配的画师")
     detailed = await tool.call(None, type="artist", query="画师", detail=True, sample_limit=3)
     assert "watercolor(2)" in detailed and "参考:" in detailed and booru.calls[-1][2] == 3
     booru.empty = True
@@ -189,6 +204,21 @@ async def resources_and_sources():
         None, type="artist", query="画师", source="gelbooru", detail="false"
     )
     assert gelbooru.calls[-1][2] == 20
+    gallery = AnimaDexClient()
+    gallery._client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"results": [
+            {"slug": "artanerka", "name": "Artanerka", "trigger": "artanerka"},
+            {"slug": "ask_(askzy)", "name": "Ask (Askzy)", "trigger": "ask (askzy)"},
+        ]})
+    ))
+    try:
+        tool.animadex = gallery
+        result = await tool.call(None, type="artist", query="askzy")
+        assert "画师词: @ask (askzy)" in result and "artanerka" not in result
+        assert await gallery.gallery_artist("不存在") is None
+    finally:
+        await gallery.close()
+
     print("compact artist query / detailed tags / source fallback / AnimaDex series and paging OK")
 
 

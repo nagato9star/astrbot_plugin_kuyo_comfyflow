@@ -486,7 +486,7 @@ class ComfyUIClient:
                                 "vae_name",
                             ):
                                 hints.append(
-                                    "模型/LoRA 文件名请用 comfyui_list_models 返回的完整路径"
+                                    "核对错误节点中的文件和目录，或通过 comfyui_lookup 查找完整路径"
                                     "（可能带子目录前缀，如 Anima\\xxx.safetensors）"
                                 )
                     if parts:
@@ -1039,6 +1039,8 @@ class ComfyUIClient:
         self,
         lora_names: list[str],
         lora_manager_catalog: dict[str, dict] | None = None,
+        *,
+        allow_online: bool = True,
     ) -> dict[str, dict]:
         """同步 LoRA 的触发词、分类、标签和用途信息。
 
@@ -1096,7 +1098,7 @@ class ComfyUIClient:
                         return
 
                 # 本地没有 → civitai 在线回退；命中和未命中都做短期缓存。
-                if self.civitai_client:
+                if allow_online and self.civitai_client:
                     try:
                         # 去掉扩展名，用文件名 stem 搜索
                         stem = name
@@ -1410,6 +1412,15 @@ class ComfyUIClient:
             logger.error(f"[ComfyUIDirect] 资源同步失败: {e}")
             return None
 
+    async def catalog_resources(self) -> dict:
+        """读取本地目录及 LoRA Manager 清单，支持按用途检索。"""
+        resources = await self.generation_resources()
+        task = self._metadata_task
+        if task is not None and not task.done():
+            await asyncio.shield(task)
+        cached = self._load_cache()
+        return copy.deepcopy(cached["resources"]) if cached else resources
+
     async def list_resources(
         self, force_refresh: bool = False
     ) -> tuple[dict[str, list[str]], bool]:
@@ -1604,12 +1615,16 @@ class ComfyUIClient:
         except Exception as e:
             logger.warning(f"[ComfyUIDirect] 后台资源补全失败: {e}")
 
-    async def selected_lora_metadata(self, resources: dict, names: list[str], require_trusted: bool = False) -> dict:
+    async def selected_lora_metadata(self, resources: dict, names: list[str], require_trusted: bool = False, *, allow_online: bool = True) -> dict:
         """Enrich only selected files for compatibility checks/known triggers."""
+        if not allow_online:
+            # 单文件接口与目录接口提供的字段可能不同，先复用本机目录侧车。
+            catalog = (await self.catalog_resources()).get("lora_meta") or {}
+            resources.setdefault("lora_meta", {}).update({name: catalog[name] for name in names if name in catalog})
         missing = [name for name in names if not (resources.get("lora_meta") or {}).get(name)
                    or (require_trusted and "trusted_trigger_words" not in resources["lora_meta"][name])]
         if missing:
-            metadata = await self._fetch_lora_trigger_words(missing)
+            metadata = await self._fetch_lora_trigger_words(missing, allow_online=allow_online)
             resources.setdefault("lora_meta", {}).update(metadata)
             async with self._resource_lock:
                 cached = self._load_cache()

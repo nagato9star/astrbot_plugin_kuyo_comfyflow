@@ -301,7 +301,7 @@ def test_slot_mapping_anima_like() -> None:
     assert slots["artist"]["node"] == "20"
     assert slots["quality"]["node"] == "21"
     assert slots["trigger_words"]["node"] == "23"
-    apply_slots(wf, slots, {"prompt": "1girl, garden", "artist": "(@x:1.0)", "trigger_words": "@t"})
+    apply_slots(wf, slots, {"prompt": "1girl, garden", "artist": "(@x:1.0)", "artist_mode": "replace", "trigger_words": "@t"})
     assert wf["22"]["inputs"]["prompt"] == "1girl, garden"
     assert wf["20"]["inputs"]["prompt"] == "(@x:1.0)"
     assert wf["23"]["inputs"]["prompt"] == "@t"
@@ -2137,6 +2137,12 @@ def test_resource_family_queries() -> None:
             pass
         async def generation_resources(self):
             return (await self.list_resources())[0]
+
+        async def catalog_resources(self):
+            return resources
+
+        async def selected_lora_metadata(self, data, names, **kwargs):
+            return data
 
         async def list_resources(self, **kwargs):
             return resources, False
