@@ -365,17 +365,19 @@ export class WorkflowGraphEditor {
       const entries = Object.entries(api || {});
       for (const [, node] of entries) this.register(node.class_type, this.definitions[node.class_type]);
       if (ui?.nodes) for (const node of ui.nodes) this.register(node.type, this.definitions[node.type], node);
+      let apiNodes;
       if (ui?.nodes?.length) {
         try {
           this.graph.configure(clone(ui));
         } catch (error) {
           this.graph.clear();
-          this.buildFromApi(api);
+          ui = null;
           console.warn("ComfyUI 画布恢复失败，使用 API 图重建", error);
         }
-      } else this.buildFromApi(api);
+      }
+      if (!ui?.nodes?.length) apiNodes = this.buildFromApi(api);
       for (const node of this.graph._nodes) {
-        const entry = api?.[String(node.id)];
+        const entry = apiNodes ? apiNodes.get(node) : api?.[String(node.id)];
         node._apiInputs = entry ? clone(entry.inputs || {}) : node._apiInputs || {};
         node._importedWidgets = ui?.nodes?.find((item) => String(item.id) === String(node.id))?.widgets_values;
         if (!entry && node.type.includes("Power Lora Loader") && Array.isArray(node._importedWidgets)) {
@@ -410,28 +412,36 @@ export class WorkflowGraphEditor {
   buildFromApi(api) {
     const entries = Object.entries(api || {});
     const nodes = new Map();
+    const apiNodes = new Map();
+    // API 图已展开子图。没有原画布时，为展开的节点分配互不冲突的画布 ID。
+    let nextId = Math.max(0, ...entries.map(([id]) => Number(id.split(":", 1)[0]))) + 1;
     for (const [id, data] of entries) {
       const node = LiteGraph.createNode(data.class_type);
       if (!node) throw new Error(`无法创建节点 ${data.class_type}`);
-      node.id = Number(id);
+      node.id = id.includes(":") ? nextId++ : Number(id);
       if (data._meta?.title) node.title = data._meta.title;
       if (data._meta?.pos) node.pos = [Number(data._meta.pos.x) || 0, Number(data._meta.pos.y) || 0];
       this.graph.add(node);
-      nodes.set(String(id), node);
+      nodes.set(id, node);
+      apiNodes.set(node, data);
     }
     for (const [id, data] of entries) {
       const target = nodes.get(String(id));
       for (const [field, value] of Object.entries(data.inputs || {})) {
         if (!isLink(value, nodes)) continue;
         const source = nodes.get(String(value[0]));
+        const output = value[1];
+        const outputCount = source.outputs?.length ?? 0;
+        for (let index = outputCount; index <= output; index++) source.addOutput(String(index), "*");
         let slot = target.findInputSlot(field);
         if (slot < 0) {
           target.addInput(field, source.outputs?.[value[1]]?.type || "*");
           slot = target.findInputSlot(field);
         }
-        source.connect(value[1], target, slot);
+        source.connect(output, target, slot);
       }
     }
+    return apiNodes;
   }
 
   syncWidgets(node) {

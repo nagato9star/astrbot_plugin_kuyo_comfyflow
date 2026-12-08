@@ -87,6 +87,18 @@ function toast(msg, isErr = false) {
   t._tm = setTimeout(() => (t.className = ""), 2400);
 }
 
+function confirmAction(message, label = "继续") {
+  const dialog = $("#action-dialog");
+  if (dialog.open) return Promise.resolve(false);
+  $("#action-dialog-message").textContent = message;
+  $("#action-dialog-accept").textContent = label;
+  dialog.returnValue = "cancel";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "accept"), { once: true });
+    dialog.showModal();
+  });
+}
+
 async function waitForBridge(timeoutMs = 20000) {
   const start = Date.now();
   while (!window.AstrBotPluginPage) {
@@ -143,7 +155,7 @@ function familyByName(name) {
 function renderWorkflowRouting() {
   const active = state.activeWorkflow;
   $("#workflow-active-name").textContent = active || "尚未选择";
-  $("#workflow-active-source").textContent = active ? (state.workflowSource === "custom" ? "已导入" : state.workflowSource) : "";
+  $("#workflow-active-source").textContent = active ? (state.workflowSource === "skill" ? "技能模板 · 只读" : "本地文件") : "";
   $("#workflow-purpose").value = state.workflowPurpose;
   const isEdit = state.workflowPurpose === "edit";
   const boundFamily = state.families.find((family) => family.workflow === active);
@@ -369,7 +381,7 @@ function renderLists() {
   for (const t of state.templates) {
     const li = document.createElement("li");
     li.className = t.name === state.activeWorkflow ? "active" : "";
-    const src = t.source === "custom" ? "已导入" : (t.source || "");
+    const src = t.source === "skill" ? "技能模板 · 只读" : "本地文件";
     const drawFamilies = state.families.filter((item) => item.workflow === t.name).map((item) => item.name);
     const editRoutes = state.editWorkflows.filter((item) => item.workflow === t.name).map((item) => item.name);
     const routes = [
@@ -377,16 +389,20 @@ function renderLists() {
       editRoutes.length ? `编辑 ${editRoutes.join("、")}` : "",
     ].filter(Boolean).join(" · ");
     li.innerHTML = `<strong>${escapeHtml(t.name)}</strong><span class="meta">${escapeHtml(src)} · ${t.node_count || "?"} 个节点${routes ? ` · ${escapeHtml(routes)}` : ""}</span>`;
-    li.addEventListener("click", () => bindWorkflow(t.name));
-    const del = document.createElement("button");
-    del.className = "wf-del";
-    del.textContent = "×";
-    del.title = "删除这张模板（生图家族、编辑路由或旧配方仍引用时会被拒绝）";
-    del.addEventListener("click", (e) => {
-      e.stopPropagation();
-      deleteTemplate(t.name);
-    });
-    li.appendChild(del);
+    li.addEventListener("click", () => bindWorkflow(t.name).catch((error) => toast(String(error), true)));
+    if (t.source !== "skill") {
+      const del = document.createElement("button");
+      del.className = "wf-del";
+      del.type = "button";
+      del.setAttribute("aria-label", `删除「${t.name}」`);
+      del.textContent = "×";
+      del.title = "删除这张模板（生图家族、编辑路由或旧配方仍引用时会被拒绝）";
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        deleteTemplate(t.name).catch((error) => toast(String(error), true));
+      });
+      li.appendChild(del);
+    }
     wfBox.appendChild(li);
   }
   const rBox = $("#recipe-list");
@@ -549,11 +565,29 @@ async function setDefaultRecipe(name) {
   }
 }
 
+async function confirmDiscardWorkflowDraft() {
+  if (!state.graphEditor?.dirty && (!state.activeWorkflow || !workflowDraftDirty())) return true;
+  return confirmAction("当前工作流有未保存的修改。放弃修改并重新读取？", "放弃修改");
+}
+
+async function refreshWorkflows() {
+  const res = await apiGet("workflows");
+  if (!res?.ok) return toast(res?.error || "读取工作流列表失败", true);
+  state.templates = res.templates || [];
+  renderLists();
+
+  const current = state.templates.find((item) => item.name === state.activeWorkflow);
+  const next = current || state.templates[0];
+  if (next) {
+    if (await bindWorkflow(next.name)) toast("已从磁盘刷新工作流");
+  } else if (await confirmDiscardWorkflowDraft()) {
+    clearWorkflow();
+    toast("工作流目录为空");
+  }
+}
+
 async function bindWorkflow(name, force = false) {
-  if (!force && state.graphEditor?.dirty && state.graphEditor.activeName !== name
-      && !confirm("当前画布有未保存的修改，确定切换工作流吗？")) return false;
-  if (!force && state.activeWorkflow && workflowDraftDirty()
-      && !confirm("当前工作流 JSON 或节点映射有未保存的修改，确定要放弃吗？")) return false;
+  if (!force && !await confirmDiscardWorkflowDraft()) return false;
   const res = await apiGet("workflow", { name });
   if (!res || !res.ok) {
     toast(res?.error || "加载工作流失败", true);
@@ -601,27 +635,34 @@ async function loadRecipe(name) {
   selectMode("recipe");
 }
 
+function clearWorkflow() {
+  state.activeWorkflow = "";
+  state.workflowSource = "";
+  state.profileSlots = {};
+  state.profileSource = "detected";
+  state.profileDropNodes = [];
+  state.slotOptions = {};
+  state.workflowJsonOriginal = "";
+  state.profileSlotsOriginal = "{}";
+  $("#workflow-json").value = "";
+  loadGraphPayload({ name: "", workflow: {} });
+  renderSlots();
+  renderWorkflowRouting();
+}
+
 async function deleteTemplate(name) {
-  if (!confirm(`删除模板「${name}」？生图家族、编辑路由或旧配方仍引用时会被拒绝。`)) return;
+  if (!await confirmAction(`删除工作流「${name}」？`, "删除")) return;
   const res = await apiPost("workflow/delete", { name });
   if (!res || !res.ok) {
     toast(res?.error || "删除失败", true);
     return;
   }
-  toast(`模板「${name}」已删除`);
-  if (state.activeWorkflow === name) {
-    state.activeWorkflow = "";
-    state.workflowSource = "";
-    state.profileSlots = {};
-    state.slotOptions = {};
-    state.workflowJsonOriginal = "";
-    state.profileSlotsOriginal = "{}";
-    $("#workflow-json").value = "";
-    if (state.graphEditor) state.graphEditor.load("", {}, null);
-    renderSlots();
-    renderWorkflowRouting();
-  }
+  if (state.activeWorkflow === name) clearWorkflow();
   await loadLists();
+  const remaining = state.templates.find((item) => item.name === name);
+  toast(remaining
+    ? `已删除原文件；「${name}」还有一份${remaining.source === "skill" ? "技能模板" : "旧文件"}`
+    : `工作流「${name}」已删除`);
 }
 
 async function saveRecipe() {
@@ -692,7 +733,7 @@ async function saveWorkflowProfile() {
 }
 
 async function importFile(file) {
-  if (state.graphEditor?.dirty && !confirm("当前画布有未保存的修改，确定导入工作流吗？")) return;
+  if (!await confirmDiscardWorkflowDraft()) return;
   const text = await file.text();
   let data;
   try {
@@ -705,7 +746,7 @@ async function importFile(file) {
     .replace(/[^A-Za-z0-9_-]/g, "_").replace(/^_+|_+$/g, "").slice(0, 64)
     || `workflow_${Date.now().toString(36)}`;
   if (state.templates.some((item) => item.name === name)
-      && !confirm(`工作流「${name}」已存在，确定覆盖吗？`)) return;
+      && !await confirmAction(`工作流「${name}」已存在，确定覆盖吗？`, "覆盖")) return;
   const res = await apiPost("workflow/import", { name, workflow: data });
   if (!res || !res.ok) {
     toast(res?.error || "导入失败", true);
@@ -713,11 +754,11 @@ async function importFile(file) {
   }
   toast(`已导入 ${name}`);
   await loadLists();
-  await bindWorkflow(name);
+  await bindWorkflow(name, true);
 }
 
 async function importFromComfy() {
-  if (state.graphEditor?.dirty && !confirm("当前画布有未保存的修改，确定从 ComfyUI 导入吗？")) return;
+  if (!await confirmDiscardWorkflowDraft()) return;
   const hist = await apiGet("comfy-history");
   const item = ((hist && hist.items) || []).find((x) => x.has_workflow);
   if (!item) {
@@ -732,7 +773,7 @@ async function importFromComfy() {
   }
   toast("已从 ComfyUI 历史导入");
   await loadLists();
-  await bindWorkflow(res.name);
+  await bindWorkflow(res.name, true);
 }
 
 async function runGenerate() {
@@ -856,8 +897,9 @@ async function saveWorkflowBinding(unbind = false) {
 }
 
 async function saveWorkflowJson() {
-  if (state.graphEditor?.dirty && !confirm("当前画布有未保存的修改，确定改用 API JSON 保存吗？")) return;
+  if (state.graphEditor?.dirty && !await confirmAction("当前画布有未保存的修改，确定改用 API JSON 保存吗？", "保存 JSON")) return;
   if (!state.activeWorkflow) return toast("请先选择工作流", true);
+  if (state.workflowSource === "skill") return toast("技能模板为只读，请在画布里使用新名称保存", true);
   if (JSON.stringify(state.profileSlots) !== state.profileSlotsOriginal) {
     return toast("先保存节点映射，再修改工作流 JSON", true);
   }
@@ -1054,7 +1096,7 @@ function renderGraphInspector(node) {
 
 async function ensureGraphEditor() {
   if (state.graphEditor) return state.graphEditor;
-  const { WorkflowGraphEditor } = await import("./graph-editor.bundle.js?v=canvas-3");
+  const { WorkflowGraphEditor } = await import("./graph-editor.bundle.js?v=canvas-4");
   const editor = new WorkflowGraphEditor($("#workflow-canvas"), {
     onChange: updateGraphStatus,
     onSelect: renderGraphInspector,
@@ -1072,9 +1114,10 @@ async function ensureGraphEditor() {
 async function saveGraph() {
   const editor = await ensureGraphEditor();
   const name = $("#graph-name").value.trim();
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) return toast("工作流名称仅允许字母、数字、下划线和连字符", true);
-  if (name !== editor.activeName && state.templates.some((item) => item.name === name)
-      && !confirm(`工作流「${name}」已存在，确认覆盖？`)) return;
+  const existing = state.templates.find((item) => item.name === name);
+  if (existing?.source === "skill") return toast("技能模板为只读，请输入新名称保存", true);
+  if (!existing && !/^[A-Za-z0-9_-]{1,64}$/.test(name)) return toast("新工作流名称仅允许字母、数字、下划线和连字符", true);
+  if (name !== editor.activeName && existing && !await confirmAction(`工作流「${name}」已存在，确认覆盖？`, "覆盖")) return;
   const graph = await editor.exportWorkflowSnapshot();
   const res = await apiPost("workflow/save", { name, ...graph });
   if (!res?.ok) return toast(res?.error || "保存工作流失败", true);
@@ -1176,7 +1219,7 @@ function bindUi() {
     });
   }
   document.addEventListener("keydown", (event) => {
-    if (state.activeMode !== "workflow" || !(event.ctrlKey || event.metaKey)) return;
+    if ($("#action-dialog").open || state.activeMode !== "workflow" || !(event.ctrlKey || event.metaKey)) return;
     const key = event.key.toLowerCase();
     if (key !== "s" && key !== "enter") return;
     event.preventDefault();
@@ -1186,6 +1229,7 @@ function bindUi() {
 
   bindGraphUi();
   $("#btn-refresh").addEventListener("click", () => refreshStatus().catch((e) => toast(String(e), true)));
+  $("#btn-refresh-workflows").addEventListener("click", () => refreshWorkflows().catch((e) => toast(String(e), true)));
   $("#tab-workflow").addEventListener("click", () => selectMode("workflow"));
   $("#tab-recipe").addEventListener("click", () => selectMode("recipe"));
   $("#btn-bind-workflow").addEventListener("click", () => saveWorkflowBinding().catch((e) => toast(String(e), true)));
@@ -1226,7 +1270,7 @@ function bindUi() {
   $("#btn-new-recipe").addEventListener("click", () => newRecipe().catch((e) => toast(String(e), true)));
   $("#btn-delete-recipe").addEventListener("click", async () => {
     if (!state.recipe.name) return;
-    if (!confirm(`删掉「${state.recipe.name}」这套？`)) return;
+    if (!await confirmAction(`删掉「${state.recipe.name}」这套？`, "删除")) return;
     const res = await apiPost("recipe/delete", { id: state.recipe.id || "", name: state.recipe.name });
     if (!res || !res.ok) return toast(res?.error || "删除失败", true);
     await newRecipe();

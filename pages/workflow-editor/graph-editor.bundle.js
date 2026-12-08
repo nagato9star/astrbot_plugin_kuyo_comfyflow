@@ -17906,17 +17906,19 @@ var WorkflowGraphEditor = class {
       const entries = Object.entries(api || {});
       for (const [, node2] of entries) this.register(node2.class_type, this.definitions[node2.class_type]);
       if (ui?.nodes) for (const node2 of ui.nodes) this.register(node2.type, this.definitions[node2.type], node2);
+      let apiNodes;
       if (ui?.nodes?.length) {
         try {
           this.graph.configure(clone(ui));
         } catch (error) {
           this.graph.clear();
-          this.buildFromApi(api);
+          ui = null;
           console.warn("ComfyUI \u753B\u5E03\u6062\u590D\u5931\u8D25\uFF0C\u4F7F\u7528 API \u56FE\u91CD\u5EFA", error);
         }
-      } else this.buildFromApi(api);
+      }
+      if (!ui?.nodes?.length) apiNodes = this.buildFromApi(api);
       for (const node2 of this.graph._nodes) {
-        const entry = api?.[String(node2.id)];
+        const entry = apiNodes ? apiNodes.get(node2) : api?.[String(node2.id)];
         node2._apiInputs = entry ? clone(entry.inputs || {}) : node2._apiInputs || {};
         node2._importedWidgets = ui?.nodes?.find((item) => String(item.id) === String(node2.id))?.widgets_values;
         if (!entry && node2.type.includes("Power Lora Loader") && Array.isArray(node2._importedWidgets)) {
@@ -17949,28 +17951,35 @@ var WorkflowGraphEditor = class {
   buildFromApi(api) {
     const entries = Object.entries(api || {});
     const nodes = /* @__PURE__ */ new Map();
+    const apiNodes = /* @__PURE__ */ new Map();
+    let nextId = Math.max(0, ...entries.map(([id]) => Number(id.split(":", 1)[0]))) + 1;
     for (const [id, data] of entries) {
       const node2 = LiteGraph.createNode(data.class_type);
       if (!node2) throw new Error(`\u65E0\u6CD5\u521B\u5EFA\u8282\u70B9 ${data.class_type}`);
-      node2.id = Number(id);
+      node2.id = id.includes(":") ? nextId++ : Number(id);
       if (data._meta?.title) node2.title = data._meta.title;
       if (data._meta?.pos) node2.pos = [Number(data._meta.pos.x) || 0, Number(data._meta.pos.y) || 0];
       this.graph.add(node2);
-      nodes.set(String(id), node2);
+      nodes.set(id, node2);
+      apiNodes.set(node2, data);
     }
     for (const [id, data] of entries) {
       const target = nodes.get(String(id));
       for (const [field, value] of Object.entries(data.inputs || {})) {
         if (!isLink(value, nodes)) continue;
         const source = nodes.get(String(value[0]));
+        const output = value[1];
+        const outputCount = source.outputs?.length ?? 0;
+        for (let index = outputCount; index <= output; index++) source.addOutput(String(index), "*");
         let slot = target.findInputSlot(field);
         if (slot < 0) {
           target.addInput(field, source.outputs?.[value[1]]?.type || "*");
           slot = target.findInputSlot(field);
         }
-        source.connect(value[1], target, slot);
+        source.connect(output, target, slot);
       }
     }
+    return apiNodes;
   }
   syncWidgets(node2) {
     const inputs = node2._apiInputs || {};

@@ -10,9 +10,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from astrbot.api import logger
@@ -123,6 +125,19 @@ class WorkflowBuilder:
     # 模板管理（WebUI 使用）
     # ------------------------------------------------------------------
 
+    def _managed_path(self, name: str) -> Path:
+        if not name or "/" in name or "\\" in name:
+            raise ValueError(f"模板名不合法: {name}")
+        try:
+            path = self.resolve_workflow_path(name)
+        except FileNotFoundError:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+                raise ValueError(f"新模板名不合法: {name}（仅允许字母数字下划线连字符，最长64）") from None
+            return self.custom_dir() / f"{name}.json"
+        if self.source_of(path) != "custom":
+            raise ValueError(f"技能模板「{name}」为只读，请使用新名称保存")
+        return path
+
     def list_templates(self) -> list[dict]:
         """列出所有可用模板：name / source(custom|skill) / node_count / title。
 
@@ -135,11 +150,15 @@ class WorkflowBuilder:
                 continue
             for p in sorted(base.glob("*.json")):
                 name = fname_to_name.get(p.name, p.stem)
-                if name in out:
-                    continue  # 优先级高的来源已收录
                 try:
-                    wf = json.loads(p.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    if self.resolve_workflow_path(name) != p:
+                        name = p.stem
+                    if name in out or self.resolve_workflow_path(name) != p:
+                        continue
+                    wf = self._load(p)
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(wf, dict):
                     continue
                 title = None
                 for node in wf.values():
@@ -157,59 +176,84 @@ class WorkflowBuilder:
                 }
         return list(out.values())
 
-    def save_template(self, name: str, wf: dict) -> Path:
-        """保存/覆盖自定义模板（写入插件数据目录 workflows/）。"""
-        if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            raise ValueError(f"模板名不合法: {name}（仅允许字母数字下划线连字符，最长64）")
-        path = self.custom_dir() / f"{name}.json"
-        path.write_text(
-            json.dumps(wf, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return path
-
-    def load_ui_template(self, name: str) -> dict | None:
-        """读取画布布局；旧模板只有 API JSON 时返回 None。"""
-        if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            return None
-        path = self.custom_dir() / "_ui" / f"{name}.json"
-        if not path.is_file():
-            return None
+    @staticmethod
+    def _write_json(path: Path, data: dict) -> None:
+        stream = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+        pending = Path(stream.name)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        return data if isinstance(data, dict) and isinstance(data.get("nodes"), list) else None
+            with stream:
+                json.dump(data, stream, ensure_ascii=False, indent=2)
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
 
-    def save_ui_template(self, name: str, ui: dict) -> Path:
-        """保存 ComfyUI 前端格式，保持节点位置、分组与控件布局。"""
-        if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            raise ValueError(f"模板名不合法: {name}")
-        if not isinstance(ui, dict) or not isinstance(ui.get("nodes"), list):
-            raise ValueError("需要 ComfyUI 前端格式工作流")
-        folder = self.custom_dir() / "_ui"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{name}.json"
-        path.write_text(json.dumps(ui, ensure_ascii=False, indent=2), encoding="utf-8")
+    @staticmethod
+    def _workflow_digest(wf: dict) -> str:
+        encoded = json.dumps(wf, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _ui_paths(self, path: Path) -> list[Path]:
+        folder = path.parent / "_ui"
+        paths = [folder / path.name]
+        for alias, filename in WORKFLOW_TEMPLATES.items():
+            if path.name == filename and not (path.parent / f"{alias}.json").is_file():
+                paths.append(folder / f"{alias}.json")
+        return paths
+
+    def save_template(self, name: str, wf: dict, *, ui: dict | None = None) -> Path:
+        """覆盖原工作流文件；画布快照只与同一次保存的 API 图配对。"""
+        path = self._managed_path(name)
+        ui_path, *legacy_ui_paths = self._ui_paths(path)
+        if ui is not None:
+            ui_path.parent.mkdir(parents=True, exist_ok=True)
+            self._write_json(ui_path, {"api_sha256": self._workflow_digest(wf), "workflow": ui})
+        self._write_json(path, wf)
+        if ui is None:
+            ui_path.unlink(missing_ok=True)
+        for old_path in legacy_ui_paths:
+            old_path.unlink(missing_ok=True)
         return path
 
-    def delete_ui_template(self, name: str) -> None:
-        if name and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            (self.custom_dir() / "_ui" / f"{name}.json").unlink(missing_ok=True)
+    def load_ui_template(self, name: str, wf: dict | None = None) -> dict | None:
+        """只恢复有指纹且与当前 API 图匹配的快照。"""
+        try:
+            path = self.resolve_workflow_path(name)
+            if self.source_of(path) != "custom":
+                return None
+            if wf is None:
+                wf = self._load(path)
+        except (OSError, ValueError):
+            return None
+        digest = self._workflow_digest(wf)
+        for ui_path in self._ui_paths(path):
+            try:
+                data = self._load(ui_path)
+                if not isinstance(data, dict) or data.get("api_sha256") != digest:
+                    continue
+                ui = data.get("workflow")
+                if isinstance(ui, dict) and isinstance(ui.get("nodes"), list):
+                    return ui
+            except (OSError, ValueError):
+                continue
+        return None
 
     def delete_template(self, name: str) -> None:
-        """删除自定义模板；内置/技能模板不允许删除。"""
-        if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
-            raise ValueError(f"模板名不合法: {name}")
-        path = self._custom_dir / f"{name}.json" if self._custom_dir else None
-        if path is not None and path.is_file():
+        """删除正在使用的本地原文件和配套快照。"""
+        path = self._managed_path(name)
+        ui_paths = self._ui_paths(path)
+        try:
             path.unlink()
-            self.delete_ui_template(name)
-            return
-        raise ValueError(f"{name} 不是自定义模板，无法删除")
+        except FileNotFoundError as exc:
+            raise ValueError(f"工作流「{name}」已不存在") from exc
+        for ui_path in ui_paths:
+            try:
+                ui_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(f"[ComfyUIDirect] 工作流已删除，画布快照清理失败 {ui_path}: {exc}")
 
     def _load(self, path: Path) -> dict:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        with path.open(encoding="utf-8-sig") as stream:
+            return json.load(stream)
 
     @staticmethod
     def drop_ui_nodes(wf: dict, drop_nodes: list[str] | tuple[str, ...] = ANIMA_DROP_NODES) -> dict:

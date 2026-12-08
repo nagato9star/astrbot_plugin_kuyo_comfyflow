@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Kuyo ComfyFlow · 工作流与配方</title>
 <link rel="stylesheet" href="./graph-editor.bundle.css?v=comfy-1" />
-<link rel="stylesheet" href="./style.css?v=comfy-1" />
+<link rel="stylesheet" href="./style.css?v=comfy-2" />
 </head>
 <body>
   <header id="topbar">
@@ -23,6 +23,7 @@
         <div class="sec-head">
           <h2>工作流图</h2>
           <div class="sec-actions">
+            <button id="btn-refresh-workflows" type="button" title="重新读取工作流目录和当前工作流">刷新</button>
             <label class="file-btn">导入<input id="file-import" type="file" accept=".json,application/json" /></label>
             <button id="btn-from-comfy" type="button" title="导入 ComfyUI 最近一次生成的工作流">刚画过的</button>
           </div>
@@ -187,6 +188,15 @@
     </aside>
   </main>
 
+  <dialog id="action-dialog" aria-labelledby="action-dialog-message">
+    <form method="dialog">
+      <p id="action-dialog-message"></p>
+      <div class="row-actions">
+        <button value="cancel" autofocus>取消</button>
+        <button id="action-dialog-accept" class="primary" value="accept">继续</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast"></div>
   <div id="init-overlay">
     <div id="init-box">
@@ -194,6 +204,6 @@
       <div id="init-text">正在打开工作台…</div>
     </div>
   </div>
-  <script type="module" src="./app.js?v=comfy-1"></script>
+  <script type="module" src="./app.js?v=comfy-2"></script>
 </body>
 </html>
