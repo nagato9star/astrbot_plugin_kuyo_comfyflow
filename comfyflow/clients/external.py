@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Any
 
@@ -158,6 +159,30 @@ class DanbooruClient:
             return []
         return [{"tag": row["title"], "names": row.get("other_names") or [], "source": "Danbooru Wiki 别名"}
                 for row in data if isinstance(row, dict) and row.get("title")]
+
+    async def character_wiki_appearance(self, tag: str) -> list[str]:
+        """读取精确角色条目的 Wiki 外观链接，避开衍生角色与作品取样。"""
+        rows = await self._get("/wiki_pages.json", {
+            "search[title]": tag, "only": "title,body", "limit": 1,
+        })
+        if not isinstance(rows, list) or len(rows) != 1:
+            return []
+        row = rows[0]
+        if not isinstance(row, dict) or str(row.get("title") or "").casefold() != tag.casefold():
+            return []
+        sections = re.split(r"(?im)^h[1-6]\.\s+([^\r\n]+)\r?\n", str(row.get("body") or ""))
+        prose = [sections[0], *(body for title, body in zip(sections[1::2], sections[2::2])
+                                if title.strip().casefold() in {"appearance", "default appearance", "design"})]
+        tags = dict.fromkeys(
+            "_".join(link.casefold().split())
+            for link in re.findall(r"\[\[([^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\]", "\n".join(prose))
+        )
+        appearance = re.compile(
+            r"(?:(?:[a-z0-9-]+_){1,3})?"
+            r"(?:hair|eyes|bangs|ponytail|twintails|braid|halo|wings|jacket|coat|shirt|dress|skirt|"
+            r"shorts|trousers|gloves|thighhighs|stockings|footwear|boots|strap|eyewear|horns|tail)"
+        )
+        return [tag.replace("_", " ") for tag in tags if appearance.fullmatch(tag)][:20]
 
     @staticmethod
     def aggregate_tags(posts: list[dict], top: int = 15) -> list[tuple[str, int]]:

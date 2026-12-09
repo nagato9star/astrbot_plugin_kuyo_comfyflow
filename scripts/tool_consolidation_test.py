@@ -25,8 +25,10 @@ class Client(ComfyUIClient):
     resource_family_rules = []
 
     def __init__(self):
+        super().__init__(host="comfy", port=8188)
         self.refreshes = []
         self.selected_metadata = []
+        self.model_queries = 0
         self.folder_queries = []
         self.history_queries = []
         self.downloads = []
@@ -45,10 +47,11 @@ class Client(ComfyUIClient):
             "vae_name": ["vae.safetensors"], "embeddings": ["embedding.pt"],
         }
 
-    async def generation_resources(self):
+    async def generation_resources(self, **kwargs):
+        self.model_queries += 1
         return self.resources
 
-    async def catalog_resources(self):
+    async def catalog_resources(self, force_refresh=False):
         return self.resources
 
     async def selected_lora_metadata(self, resources, names, **kwargs):
@@ -143,6 +146,48 @@ class Animadex(AnimaDexClient):
         return "series reference"
 
 
+async def model_folder_routes():
+    attempts = []
+    responses = {
+        "/models/diffusion_models": (200, ["Anima/base.safetensors"]),
+        "/models/text_encoders": (200, ["encoder.safetensors"]),
+        "/models/checkpoints": (200, ["SDXL/base.ckpt"]),
+        "/models/LLM": (200, ["model.gguf"]),
+        "/models/vae": (200, ["vae.safetensors"]),
+    }
+
+    def request(req):
+        attempts.append(req.url.path)
+        status, data = responses.get(req.url.path, (404, None))
+        return httpx.Response(status, json=data)
+
+    client = ComfyUIClient(host="comfy", port=8188)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(request), base_url=client.base_url)
+    try:
+        assert await client.list_models_folder("unet") == ["Anima/base.safetensors"]
+        assert await client.list_models_folder("clip") == ["encoder.safetensors"]
+        assert await client.list_models_folder("checkpoints") == ["SDXL/base.ckpt"]
+        assert await client.list_models_folder("LLM") == ["model.gguf"]
+        assert await client.list_models_folder("VAE") == ["vae.safetensors"]
+        assert await client.list_models_folder("missing") is None
+        assert attempts == ["/models/diffusion_models", "/models/text_encoders", "/models/checkpoints",
+                            "/models/LLM", "/models/VAE", "/models/vae", "/models/missing"]
+
+        responses["/models/unet"] = (200, ["legacy.safetensors"])
+        responses["/models/diffusion_models"] = (404, None)
+        assert await client.list_models_folder("diffusion_models") == ["legacy.safetensors"]
+        assert attempts[-2:] == ["/models/diffusion_models", "/models/unet"]
+
+        for status, data, expected in [(200, [], []), (503, None, None)]:
+            attempts.clear()
+            responses["/models/diffusion_models"] = (status, data)
+            assert await client.list_models_folder("unet") == expected
+            assert attempts == ["/models/diffusion_models"]
+    finally:
+        await client.close()
+    print("ComfyUI model folders use canonical API categories with legacy fallback on 404")
+
+
 async def resources_and_sources():
     client = Client()
     tool = ComfyuiLookupTool(client=client)
@@ -164,12 +209,16 @@ async def resources_and_sources():
     assert "next_offset=1" in first and "clip_2" in second and "clip_1" not in second
     assert "CLIP: 2" in await tool.call(None, type="all")
     assert "CLIP: clip_1" in await tool.call(None, type="all", query="clip_1")
+    refreshes_before = len(client.refreshes)
+    model_queries_before = client.model_queries
     checkpoint = await tool.call(None, type="folder", folder="checkpoints", model_family="anima")
     unet = await tool.call(None, type="folder", folder="unet", model_family="anima")
     assert "checkpoint_only" in checkpoint and "unet_only" not in checkpoint
     assert "unet_only" in unet and "checkpoint_only" not in unet
     assert "nested/example.bin" in await tool.call(None, type="folder", folder="custom")
     assert "查询失败" in await tool.call(None, type="folder", folder="missing")
+    assert len(client.refreshes) == refreshes_before
+    assert client.model_queries == model_queries_before
     info = client.resources["lora_meta"]["Anima/style.safetensors"]
     info.update(description="适合水彩插画。" * 80, notes="详细备注", tags=["watercolor"],
                 usage_tips={"strength": 0.6})
@@ -337,6 +386,7 @@ async def outputs_and_scope(root):
 
 
 async def main():
+    await model_folder_routes()
     await resources_and_sources()
     with tempfile.TemporaryDirectory() as directory:
         await recipe_discovery(Path(directory) / "recipes")

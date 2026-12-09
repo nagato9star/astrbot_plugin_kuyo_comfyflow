@@ -31,11 +31,13 @@ from ..workflows.slots import parse_lora
 from ..workflows.slots import read_current_values
 from ..workflows.slots import resolve_size
 from ..resources.catalog import exact_matches
+from ..resources.catalog import filename_matches
 from ..resources.catalog import filter_family
 from ..resources.catalog import metadata_for
+from ..resources.catalog import model_argument
 from ..resources.catalog import selection_error
 from ..workflows.builder import WorkflowBuilder
-from .common import _ASYNC_GENERATION_HINT, _enqueue_generation, _has_lora_input, _lora_array_schema, _match_resource, _remember_image_path, _remember_prompt_id, _validate_generation_values, _wait_outputs
+from .common import _ASYNC_GENERATION_HINT, _enqueue_generation, _has_lora_input, _lora_array_schema, _remember_image_path, _remember_prompt_id, _validate_generation_values, _wait_outputs
 from .reference import _match_lora_resources
 
 
@@ -70,7 +72,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 },
                 "model": {
                     "type": "string",
-                    "description": "换底模。用户没点名就不要填。关键词或文件名",
+                    "description": "用户指定底模时填写模型名，或直接照填 comfyui_lookup 返回的 model 值。插件会解析完整路径。",
                 },
                 "lora": {
                     **_lora_array_schema("按实际需求用 comfyui_lookup 查询并选用 LoRA，传对象数组，可附推荐 strength，并带上已知触发词。按工作流映射顺序覆盖可选槽位，独立加速 LoRA 保留。省略沿用工作流，空数组关闭可选 LoRA；旧版字符串调用仍兼容"),
@@ -198,12 +200,13 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
     async def _resolve_model(self, query: str, family: str = "", resources: dict | None = None) -> tuple[str | None, str | None]:
         resources = resources if resources is not None else await self._resource_lists()
         names = self._family_candidates(resources, "model", query, family)
-        hits = _match_resource(names, query)
+        hits = [name for name, _, _ in filename_matches(names, query, include_near=False)]
         if len(hits) == 1:
             return hits[0], None
         if not hits:
-            return None, f"家族 {family} 中未找到可用底模「{query}」。请用 comfyui_lookup(type=model, model_family=家族) 查询；未知资源需核实后填写完整文件名。"
-        return None, f"底模名称有歧义：{'、'.join(hits[:6])}。请填写含目录的完整文件名。"
+            return None, f"家族 {family} 中未找到可用底模「{query}」。请用 comfyui_lookup(type=model, model_family=家族) 查询后填写返回的 model 值。"
+        options = "、".join(model_argument(name, names) for name in hits[:6])
+        return None, f"底模名称有歧义，请选择具体的 model 值：{options}。"
 
 
     async def _resolve_loras(self, raw: Any, family: str = "", resources: dict | None = None) -> tuple[list[dict] | None, str | None]:

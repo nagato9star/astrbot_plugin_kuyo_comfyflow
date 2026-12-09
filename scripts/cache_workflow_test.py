@@ -10,6 +10,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import httpx
+
 import smoke_test  # noqa: F401 - offline AstrBot fixtures
 from comfyflow.clients.comfyui import ComfyUIClient
 from comfyflow.storage.images import manage_cache, save_image
@@ -140,7 +142,7 @@ async def resource_retention(root: Path) -> None:
 
 async def fast_model_lookup() -> None:
     class FastClient(ComfyUIClient):
-        async def generation_resources(self, force_refresh=False):
+        async def generation_resources(self, **kwargs):
             return {"unet_name": ["base.safetensors"], "lora_name": [], "lora_meta": {}}
 
         async def list_resources(self, force_refresh=False):
@@ -152,6 +154,59 @@ async def fast_model_lookup() -> None:
             None, type="model", query="base.safetensors"
         )
         assert "base.safetensors" in result
+    finally:
+        await client.close()
+
+
+async def model_folders_when_node_catalog_times_out() -> None:
+    attempts = []
+    routes = {
+        "/models/diffusion_models": [r"Anima\base.safetensors"],
+        "/models/checkpoints": ["SDXL/complete.safetensors"],
+        "/models/loras": ["Anima/style.safetensors"],
+        "/models/text_encoders": ["encoder.safetensors"],
+        "/models/vae": [],
+    }
+
+    def handler(request):
+        path = request.url.path
+        attempts.append(path)
+        if path == "/object_info":
+            raise httpx.ReadTimeout("node catalog is stalled")
+        return httpx.Response(200, json=routes[path])
+
+    client = ComfyUIClient("test", 8188, request_timeout=0.15, lora_manager_enabled=False)
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(handler))
+    try:
+        await client.generation_resources()
+        result = await ComfyuiLookupTool(client=client).call(None, type="model", model_family="anima", query="base")
+        assert 'model="base.safetensors"' in result
+        assert attempts[0] == "/object_info" and set(attempts) >= routes.keys()
+        assert attempts.count("/object_info") == 1
+        assert (await client.generation_resources())["unet_name"] == [
+            r"Anima\base.safetensors", "SDXL/complete.safetensors"
+        ]
+    finally:
+        await client.close()
+
+
+async def model_lookup_starts_with_folders() -> None:
+    attempts = []
+
+    def handler(request):
+        path = request.url.path
+        attempts.append(path)
+        assert path.startswith("/models/")
+        if path == "/models/diffusion_models":
+            return httpx.Response(200, json=["Anima/base.safetensors"])
+        return httpx.Response(200, json=[])
+
+    client = ComfyUIClient("test", 8188, lora_manager_enabled=False)
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(handler))
+    try:
+        result = await ComfyuiLookupTool(client=client).call(None, type="model", model_family="anima", query="base")
+        assert 'model="base.safetensors"' in result
+        assert "/models/diffusion_models" in attempts and "/object_info" not in attempts
     finally:
         await client.close()
 
@@ -288,6 +343,8 @@ async def main() -> None:
         image_retention(root / "images")
         await resource_retention(root / "resources")
         await fast_model_lookup()
+        await model_folders_when_node_catalog_times_out()
+        await model_lookup_starts_with_folders()
         graph_recognition(root / "profiles")
     print(
         "image/cache integrity / partial catalogs / offline retention / output graph / ambiguity / stable links and inputs OK"

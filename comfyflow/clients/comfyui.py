@@ -18,6 +18,7 @@ import struct
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -72,8 +73,33 @@ POWER_LORA_CLASS = "Power Lora Loader (rgthree)"
 # 模型文件扩展名（识别 object_info 里的资源文件名）
 MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".sft", ".bin", ".gguf")
 
+# /models 使用注册分类名。旧版 ComfyUI 使用 unet 与 clip。
+_LEGACY_MODEL_FOLDERS = {"unet": "diffusion_models", "clip": "text_encoders"}
+_NATIVE_MODEL_LOADERS = ("UNETLoader", "CheckpointLoaderSimple", "CheckpointLoader")
+
+
 LORA_MANAGER_NEGATIVE_RETRY_SECONDS = 60.0
 CIVITAI_LORA_CACHE_SECONDS = 24 * 60 * 60
+
+
+def _model_path_key(name: str) -> str:
+    """仅合并路径分隔符不同的别名，保留文件名的原始大小写。"""
+    return name.replace("\\", "/")
+
+
+def _model_names(names: list[str]) -> list[str]:
+    unique = {}
+    for name in names:
+        unique.setdefault(_model_path_key(name), name)
+    return list(unique.values())
+
+
+def _model_metadata(metadata: dict, names: list[str]) -> dict:
+    by_path = {_model_path_key(name): info for name, info in metadata.items()}
+    return {
+        name: metadata.get(name, by_path[_model_path_key(name)])
+        for name in names if _model_path_key(name) in by_path
+    }
 
 
 def safe_output_path(output_dir: Path, filename: str) -> Path:
@@ -291,15 +317,18 @@ class ComfyUIClient:
         attempts: int = RETRY_ATTEMPTS,
         retry_exc: tuple[type[Exception], ...] = RETRYABLE_EXC,
         log_errors: bool = True,
+        allow_not_found: bool = False,
         label: str = "",
     ) -> httpx.Response | None:
         """带退避重试的 HTTP 请求；仅对连接级异常（ZeroTier 抽风）重试。
 
         4xx/5xx 等明确失败不重试。最终失败返回 None。
+        allow_not_found=True 时返回 404 响应，让调用方按需回退。
         log_errors=False 时静默失败（不打 ERROR 日志），用于预期可能 404 的探测请求。
         """
         last_exc: Exception | None = None
-        for i in range(attempts):
+        attempt = 0
+        for attempt in range(1, attempts + 1):
             if self._closed:
                 return None
             try:
@@ -307,12 +336,13 @@ class ComfyUIClient:
                     method, path, params=params, json=json_body,
                     timeout=self.request_timeout if timeout is None else timeout,
                 )
-                resp.raise_for_status()
+                if not allow_not_found or resp.status_code != 404:
+                    resp.raise_for_status()
                 return resp
             except retry_exc as e:
                 last_exc = e
-                if i < attempts - 1:
-                    await asyncio.sleep(RETRY_BACKOFF * (2**i))
+                if attempt < attempts:
+                    await asyncio.sleep(RETRY_BACKOFF * 2 ** (attempt - 1))
                     continue
             except httpx.HTTPError as e:
                 last_exc = e
@@ -321,7 +351,7 @@ class ComfyUIClient:
             where = f" {label}" if label else ""
             logger.error(
                 f"[ComfyUIDirect] {method} {self.base_url}{path}{where} 失败 "
-                f"({attempts} 次尝试): {last_exc}"
+                f"({attempt} 次尝试): {last_exc}"
             )
         return None
 
@@ -486,8 +516,7 @@ class ComfyUIClient:
                                 "vae_name",
                             ):
                                 hints.append(
-                                    "核对错误节点中的文件和目录，或通过 comfyui_lookup 查找完整路径"
-                                    "（可能带子目录前缀，如 Anima\\xxx.safetensors）"
+                                    "用 comfyui_lookup 查询模型或 LoRA，并检查当前工作流的加载节点是否支持该文件"
                                 )
                     if parts:
                         msg += "（" + "；".join(parts[:3]) + "）"
@@ -1217,11 +1246,20 @@ class ComfyUIClient:
         return name, None
 
     async def list_models_folder(self, folder: str) -> list[str] | None:
-        """GET /models/{folder}：列出某目录下的模型文件。folder 如 loras/checkpoints。"""
-        resp = await self._request_with_retry(
-            "GET", f"/models/{folder}", label=f"列模型 {folder}"
-        )
-        if resp is None:
+        """按 ComfyUI 注册分类列文件。新版分类返回 404 时回退旧名。"""
+        key = folder.casefold()
+        canonical = _LEGACY_MODEL_FOLDERS.get(key, key)
+        legacy = next((old for old, current in _LEGACY_MODEL_FOLDERS.items() if current == canonical), None)
+        candidates = (canonical, legacy) if legacy else tuple(dict.fromkeys((folder, key)))
+        for category in candidates:
+            resp = await self._request_with_retry(
+                "GET", f"/models/{quote(category, safe='')}", allow_not_found=True, label=f"列模型 {category}"
+            )
+            if resp is None:
+                return None
+            if resp.status_code != 404:
+                break
+        else:
             return None
         try:
             data = resp.json()
@@ -1307,7 +1345,9 @@ class ComfyUIClient:
                     out[target].append(value)
 
         # 同时扫 required/optional，兼容自定义节点把模型选择器声明在 optional 的情况。
-        for info in obj.values():
+        # 提交时保留标准加载器接受的路径写法，自定义节点可能返回另一种斜杠。
+        for node_type in dict.fromkeys((*_NATIVE_MODEL_LOADERS, *obj)):
+            info = obj.get(node_type)
             if not isinstance(info, dict):
                 continue
             inputs = info.get("input") or {}
@@ -1340,6 +1380,7 @@ class ComfyUIClient:
                         for name in sub_val[0]:
                             if isinstance(name, str) and name.casefold().endswith(MODEL_EXTS) and name not in out["lora_name"]:
                                 out["lora_name"].append(name)
+        out["unet_name"] = _model_names(out["unet_name"])
         return out
 
     def _load_cache(self) -> dict | None:
@@ -1361,6 +1402,14 @@ class ComfyUIClient:
             logger.warning(f"[ComfyUIDirect] 读取模型缓存失败: {e}")
             return self._memory_cache
 
+
+    def folder_only_catalog(self) -> bool:
+        return (self._load_cache() or {}).get("from_node_catalog") is False
+
+    def cached_model_metadata(self) -> dict:
+        """按分类列模型时复用已有的归类信息，无需刷新节点清单。"""
+        cached = self._load_cache() or {}
+        return (cached.get("resources") or {}).get("model_meta") or {}
 
     def _save_cache(self, data: dict) -> None:
         self._memory_cache = data
@@ -1412,9 +1461,9 @@ class ComfyUIClient:
             logger.error(f"[ComfyUIDirect] 资源同步失败: {e}")
             return None
 
-    async def catalog_resources(self) -> dict:
-        """读取本地目录及 LoRA Manager 清单，支持按用途检索。"""
-        resources = await self.generation_resources()
+    async def catalog_resources(self, force_refresh: bool = False) -> dict:
+        """读取资源及 LoRA Manager 目录，免去逐个扫描权重元数据。"""
+        resources = await self.generation_resources(force_refresh, prefer_folders=True)
         task = self._metadata_task
         if task is not None and not task.done():
             await asyncio.shield(task)
@@ -1521,36 +1570,89 @@ class ComfyUIClient:
                 events.forget(prompt_id)
         return None, f"等待超时（{budget:g}s），任务可能仍在排队或执行。prompt_id: {prompt_id}，可继续查询该任务。"
 
-    async def generation_resources(self, force_refresh: bool = False) -> dict:
+    async def _node_resource_snapshot(self) -> tuple[dict, set[str]] | None:
+        """从加载节点读取目录，包括自定义节点提供的资源。"""
+        deadline = min(self.request_timeout, 5.0)
+        try:
+            async with asyncio.timeout(deadline):
+                obj = await self.get_object_info(force_refresh=True)
+        except TimeoutError:
+            obj = None
+        if obj:
+            available = set()
+            for definition in obj.values():
+                if not isinstance(definition, dict):
+                    continue
+                inputs = definition.get("input") or {}
+                for section in ("required", "optional"):
+                    section_inputs = inputs.get(section) or {}
+                    if not isinstance(section_inputs, dict):
+                        continue
+                    for field, spec in section_inputs.items():
+                        if field in RESOURCE_INPUT_TARGETS and isinstance(spec, list) and spec and isinstance(spec[0], list):
+                            available.add(RESOURCE_INPUT_TARGETS[field])
+            return self._extract_resources(obj), available
+        return None
+
+    async def _folder_resource_snapshot(self) -> tuple[dict, set[str]] | None:
+        """仅读模型分类接口，无需加载全量节点定义。"""
+        deadline = min(self.request_timeout, 5.0)
+        folders = {
+            "diffusion_models": "unet_name",
+            "checkpoints": "unet_name",
+            "loras": "lora_name",
+            "text_encoders": "clip_name",
+            "vae": "vae_name",
+        }
+
+        async def folder_files(folder):
+            try:
+                async with asyncio.timeout(deadline):
+                    return await self.list_models_folder(folder)
+            except TimeoutError:
+                return None
+
+        listings = await asyncio.gather(*(folder_files(folder) for folder in folders))
+        resources = {field: [] for field in folders.values()}
+        available = set()
+        for field, names in zip(folders.values(), listings):
+            if names is not None:
+                resources[field].extend(names)
+                available.add(field)
+        return (resources, available) if available else None
+
+    async def generation_resources(self, force_refresh: bool = False, *, prefer_folders: bool = False) -> dict:
         """Fast catalog for generation; full LoRA enrichment never holds this lock."""
         async with self._resource_lock:
             cached = self._load_cache()
-            fresh = not force_refresh and cached and (self.cache_ttl > 0 and time.time() - cached.get("fetched_at", 0) < self.cache_ttl)
+            previous = (cached or {}).get("resources", {})
+            old_models = previous.get("unet_name") or []
+            unique_models = _model_names(old_models)
+            has_model_aliases = len(old_models) != len(unique_models)
+            fresh = (not force_refresh and not has_model_aliases and cached and self.cache_ttl > 0
+                     and time.time() - cached.get("fetched_at", 0) < self.cache_ttl)
             if not fresh:
-                obj = await self.get_object_info(force_refresh=True)
-                if obj:
-                    resources = self._extract_resources(obj)
-                    previous = (cached or {}).get("resources", {})
-                    available = set()
-                    for definition in obj.values():
-                        if not isinstance(definition, dict):
-                            continue
-                        inputs = definition.get("input") or {}
-                        for section in ("required", "optional"):
-                            section_inputs = inputs.get(section) or {}
-                            if not isinstance(section_inputs, dict):
-                                continue
-                            for field, spec in section_inputs.items():
-                                if field in RESOURCE_INPUT_TARGETS and isinstance(spec, list) and spec and isinstance(spec[0], list):
-                                    available.add(RESOURCE_INPUT_TARGETS[field])
+                direct = prefer_folders and not cached
+                if direct:
+                    snapshot = await self._folder_resource_snapshot()
+                    from_node_catalog = snapshot is None
+                    if snapshot is None:
+                        snapshot = await self._node_resource_snapshot()
+                else:
+                    snapshot = await self._node_resource_snapshot()
+                    from_node_catalog = snapshot is not None
+                    if snapshot is None:
+                        snapshot = await self._folder_resource_snapshot()
+                if snapshot is not None:
+                    resources, available = snapshot
                     # A partial /object_info response cannot erase absent catalogs.
                     # An explicitly present empty enum remains an authoritative removal.
                     for field in resources:
                         if field not in available and field in previous:
                             resources[field] = copy.deepcopy(previous[field])
                     resources["embeddings"] = previous.get("embeddings", [])
-                    resources["model_meta"] = {name: info for name, info in previous.get("model_meta", {}).items()
-                                               if name in resources.get("unet_name", [])}
+                    resources["unet_name"] = _model_names(resources["unet_name"])
+                    resources["model_meta"] = _model_metadata(previous.get("model_meta", {}), resources["unet_name"])
                     resources["lora_meta"] = {name: info for name, info in previous.get("lora_meta", {}).items()
                                               if name in resources.get("lora_name", [])}
                     same_loras = set(resources["lora_name"]) == set(previous.get("lora_name") or [])
@@ -1558,10 +1660,17 @@ class ComfyUIClient:
                     retain_enrichment = same_loras and not (force_refresh and refresh_loras)
                     cached = {
                         **(cached or {}), "fetched_at": time.time(), "resources": resources,
+                        "from_node_catalog": from_node_catalog,
                         "lora_metadata_v3": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_metadata_v3")),
                         "lora_metadata_v4": bool(retain_enrichment and (cached or {}).get("lora_metadata_v4")),
                         "lora_catalog_ready": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_catalog_ready")),
                     }
+                    self._save_cache(cached)
+                elif has_model_aliases:
+                    # 离线时也不返回重复候选，保留库中最先记录的拼写。
+                    cached = copy.deepcopy(cached)
+                    cached["resources"]["unet_name"] = unique_models
+                    cached["resources"]["model_meta"] = _model_metadata(previous.get("model_meta", {}), unique_models)
                     self._save_cache(cached)
             resources = copy.deepcopy((cached or {}).get("resources", {
                 "unet_name": [], "lora_name": [], "clip_name": [], "vae_name": [], "lora_meta": {},
@@ -1603,8 +1712,9 @@ class ComfyUIClient:
                             previous = merged.get(name, {})
                             trusted = self.normalize_lora_metadata(info).get("trigger_words") or []
                             info = self.normalize_lora_metadata(info, fallback=previous)
-                            info["trusted_trigger_words"] = list(dict.fromkeys(
-                                list(previous.get("trusted_trigger_words") or []) + trusted))
+                            if trusted or "trusted_trigger_words" in previous:
+                                info["trusted_trigger_words"] = list(dict.fromkeys(
+                                    list(previous.get("trusted_trigger_words") or []) + trusted))
                         merged[name] = {**merged.get(name, {}), **info}
                     if embeddings is not None:
                         updated["resources"]["embeddings"] = embeddings
@@ -1615,23 +1725,33 @@ class ComfyUIClient:
         except Exception as e:
             logger.warning(f"[ComfyUIDirect] 后台资源补全失败: {e}")
 
-    async def selected_lora_metadata(self, resources: dict, names: list[str], require_trusted: bool = False, *, allow_online: bool = True) -> dict:
+    async def selected_lora_metadata(
+        self, resources: dict, names: list[str], require_trusted: bool = False, *, allow_online: bool = True
+    ) -> dict:
         """Enrich only selected files for compatibility checks/known triggers."""
         if not allow_online:
             # 单文件接口与目录接口提供的字段可能不同，先复用本机目录侧车。
             catalog = (await self.catalog_resources()).get("lora_meta") or {}
-            resources.setdefault("lora_meta", {}).update({name: catalog[name] for name in names if name in catalog})
+            available = resources.setdefault("lora_meta", {})
+            for name in names:
+                if name in catalog:
+                    available[name] = {**catalog[name], **available.get(name, {})}
         missing = [name for name in names if not (resources.get("lora_meta") or {}).get(name)
                    or (require_trusted and "trusted_trigger_words" not in resources["lora_meta"][name])]
         if missing:
             metadata = await self._fetch_lora_trigger_words(missing, allow_online=allow_online)
-            resources.setdefault("lora_meta", {}).update(metadata)
+            available = resources.setdefault("lora_meta", {})
+            for name, info in metadata.items():
+                available[name] = {**available.get(name, {}), **info}
             async with self._resource_lock:
                 cached = self._load_cache()
                 if cached:
                     updated = copy.deepcopy(cached)
                     known_names = updated["resources"].get("lora_name", [])
-                    updated["resources"].setdefault("lora_meta", {}).update({name: value for name, value in metadata.items() if name in known_names})
+                    local = updated["resources"].setdefault("lora_meta", {})
+                    for name, info in metadata.items():
+                        if name in known_names:
+                            local[name] = {**local.get(name, {}), **info}
                     self._save_cache(updated)
         return resources
 

@@ -90,6 +90,12 @@ class StubClient(ComfyUIClient):
                  "unet_name": ["flux-base.safetensors"],
                  "lora_meta": {}, "model_meta": {}}, False)
 
+    async def generation_resources(self, **kwargs):
+        return (await self.list_resources())[0]
+
+    async def selected_lora_metadata(self, resources, names, **kwargs):
+        return resources
+
     async def get_lora_manager_metadata(self, name):
         return None
 

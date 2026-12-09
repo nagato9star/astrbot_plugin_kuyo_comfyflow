@@ -267,41 +267,53 @@ class CharacterTagLookup:
         # A cancelled caller must not cancel the refresh shared by other lookups.
         await asyncio.shield(self._names_task)
 
-    async def _reference(self, tag: str) -> dict | None:
+    async def _animadex_reference(self, tag: str) -> dict | None:
         try:
             async with asyncio.timeout(self.timeout):
                 data = await self._json(
                     self.reference_url + "/api/characters/search", {"q": tag, "page": 1}
                 )
-            if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, TimeoutError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            return None
+        rows = [
+            row
+            for row in data["results"]
+            if isinstance(row, dict)
+            and normalize_name(row.get("slug", "")) == normalize_name(tag)
+        ]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        return {
+            "appearance_source": "AnimaDex 角色样例",
+            "appearance_tags": _tags(row.get("tags")),
+            "trigger": str(row.get("trigger") or ""),
+            "copyright": str(row.get("copyright") or ""),
+        }
+
+    async def _reference(self, tag: str) -> dict | None:
+        try:
+            detail = await self._animadex_reference(tag) or {}
+            wiki = getattr(self.danbooru, "character_wiki_appearance", None)
+            if wiki is not None and not detail.get("appearance_tags"):
+                try:
+                    async with asyncio.timeout(self.timeout):
+                        tags = await wiki(tag)
+                except (httpx.HTTPError, ValueError, TypeError, TimeoutError):
+                    tags = []
+                if tags:
+                    detail.update(appearance_tags=tags, appearance_source="Danbooru 角色 Wiki")
+            if not detail:
                 return None
-            rows = [
-                row
-                for row in data["results"]
-                if isinstance(row, dict)
-                and normalize_name(row.get("slug", "")) == normalize_name(tag)
-            ]
-            if len(rows) != 1:
-                return None
-            row = rows[0]
-            detail = {
-                "saved_at": time.time(),
-                "reference_url": self.reference_url,
-                "appearance_tags": _tags(row.get("tags")),
-                "trigger": str(row.get("trigger") or ""),
-                "copyright": str(row.get("copyright") or ""),
-            }
+            detail.update(saved_at=time.time(), reference_url=self.reference_url)
             self.details[tag] = detail
-            # Bound the disk cache independently of the much larger name index.
             if len(self.details) > 512:
-                oldest = min(
-                    self.details, key=lambda key: self.details[key].get("saved_at", 0)
-                )
+                oldest = min(self.details, key=lambda key: self.details[key].get("saved_at", 0))
                 self.details.pop(oldest, None)
             await self._persist()
             return detail
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError, TypeError, TimeoutError):
-            return None
         finally:
             self._misses[tag] = time.monotonic()
 
@@ -311,6 +323,8 @@ class CharacterTagLookup:
             isinstance(cached, dict)
             and cached.get("reference_url") == self.reference_url
             and time.time() - cached.get("saved_at", 0) < self.ttl
+            and (cached.get("appearance_tags") or cached.get("appearance_source")
+                 or not getattr(self.danbooru, "character_wiki_appearance", None))
         ):
             return copy.deepcopy(cached)
         if not self.reference_url or time.monotonic() - self._misses.get(tag, -60) < 60:
@@ -407,7 +421,7 @@ class CharacterTagLookup:
                 detail = await self._get_reference(entry["tag"])
                 if detail:
                     entry.update(detail)
-                    entry["appearance_source"] = "AnimaDex 角色样例"
+                    entry.setdefault("appearance_source", "AnimaDex 角色样例")
             else:
                 entry["appearance_source"] = "配置／本地角色库"
         return {

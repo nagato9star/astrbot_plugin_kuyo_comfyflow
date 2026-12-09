@@ -235,6 +235,37 @@ async def check_booru():
     )
 
 
+async def check_wiki_fallback(root):
+    tag = "exusiai_the_new_covenant_(arknights)"
+    calls = []
+
+    def wiki_handler(request):
+        calls.append(request.url.path)
+        assert request.url.path == "/wiki_pages.json" and request.url.params["search[title]"] == tag
+        return httpx.Response(200, json=[{
+            "title": tag,
+            "body": "She has [[red hair]] and [[detached wings]]. [[exusiai_(arknights)|Exusiai]].\n"
+                    "h4. Appearance\n\n[[black jacket]]\n"
+                    "h4. See also\n\n[[blue eyes]]",
+        }])
+
+    booru = DanbooruClient()
+    attach_client(booru, wiki_handler)
+    service = CharacterTagLookup(root, enabled=False, danbooru=booru, aliases=[{
+        "name": "新约能天使", "tag": tag,
+    }])
+    attach_client(service, lambda _: httpx.Response(200, json={"results": [{"slug": "exusiai_(arknights)"}]}))
+    try:
+        result = await service.lookup("新约能天使")
+        assert result["matches"][0]["appearance_tags"] == ["red hair", "detached wings", "black jacket"]
+        assert "Danbooru 角色 Wiki" in format_character_result(result)
+        assert await service.lookup("新约能天使") == result
+        assert calls == ["/wiki_pages.json"]
+    finally:
+        await service.close()
+        await booru.close()
+
+
 async def check_learned_names_and_colors():
     class NewCharacterSource:
         count = 0
@@ -366,6 +397,7 @@ async def main():
         await check_lookup(root)
         await check_failures(root)
         await check_booru()
+        await check_wiki_fallback(root / "wiki")
         await check_learned_names_and_colors()
     print(
         "character lookup identity / ambiguity / reference / cache / override / no-post regressions OK"

@@ -22,7 +22,7 @@ from comfyflow.workflows.parameters import fill_trigger_words
 from comfyflow.workflows.registry import ModelFamilyRegistry, WorkflowProfileStore
 from comfyflow.storage.recipes import RecipeStore
 from comfyflow.workflows.slots import detect_slots
-from comfyflow.tools import ComfyuiDrawTool, ComfyuiRecipeDrawTool
+from comfyflow.tools import ComfyuiDrawTool, ComfyuiLookupTool, ComfyuiRecipeDrawTool
 from comfyflow.workflows.builder import WorkflowBuilder
 
 PLUGIN = Path(__file__).resolve().parents[1]
@@ -314,6 +314,8 @@ async def quick_catalog(root):
         async def get_object_info(self, force_refresh=False):
             self.object_reads += 1
             return {
+                "CustomLoader": {"input": {"required": {"unet_name": [["Anima/example.safetensors"]]}}},
+                "UNETLoader": {"input": {"required": {"unet_name": [[r"Anima\example.safetensors"]]}}},
                 "LoraLoader": {
                     "input": {
                         "required": {
@@ -342,7 +344,15 @@ async def quick_catalog(root):
             }
 
     client = CatalogClient()
+    client._save_cache({"fetched_at": time.time(), "resources": {
+        "unet_name": ["Anima/example.safetensors", r"Anima\example.safetensors"],
+        "model_meta": {"Anima/example.safetensors": {"model_family": "anima"}},
+    }})
     first = await client.generation_resources()
+    assert first["unet_name"] == [r"Anima\example.safetensors"]
+    assert first["model_meta"][r"Anima\example.safetensors"]["model_family"] == "anima"
+    draw = ComfyuiDrawTool(client=client)
+    assert await draw._resolve_model("example.safetensors", "anima", first) == (r"Anima\example.safetensors", None)
     second = await asyncio.wait_for(client.generation_resources(), 0.2)
     assert client.object_reads == 1 and len(second["lora_name"]) == 50
     await client.selected_lora_metadata(first, ["lora_49.safetensors"])
@@ -350,7 +360,10 @@ async def quick_catalog(root):
     first["lora_name"].clear()
     assert len((await client.generation_resources())["lora_name"]) == 50
     gate.set()
-    await client._metadata_task
+    lookup = ComfyuiLookupTool(client=client)
+    result = await lookup.call(None, type="lora", query="lora_48.safetensors")
+    assert "lora_48.safetensors" in result and "known_trigger" in result
+    assert client.enriched == [["lora_49.safetensors"], ["lora_48.safetensors"]]
     assert (await client.generation_resources())["lora_meta"]["lora_49.safetensors"][
         "trigger_words"
     ] == ["known_trigger"]
@@ -421,16 +434,18 @@ async def idempotent_result(root):
 
 
 async def trigger_and_snapshot(root):
+    model_name = r"Anima\MiaoMiao Harem _Anima 2.9b_BETA_1.1_n.safetensors"
+
     class DrawClient(QuietClient):
         def __init__(self):
             super().__init__("test", 8188, timeout=1)
             self.snapshots = 0
             self.submitted = []
 
-        async def generation_resources(self):
+        async def generation_resources(self, **kwargs):
             self.snapshots += 1
             return {
-                "unet_name": ["base.safetensors"],
+                "unet_name": ["base.safetensors", model_name],
                 "lora_name": ["style.safetensors"],
                 "lora_meta": {
                     "style.safetensors": {
@@ -440,7 +455,10 @@ async def trigger_and_snapshot(root):
                         "source": "lora_manager",
                     }
                 },
-                "model_meta": {"base.safetensors": {"model_family": "demo"}},
+                "model_meta": {
+                    "base.safetensors": {"model_family": "demo"},
+                    model_name: {"model_family": "demo"},
+                },
             }
 
         async def submit_prompt_detail(self, workflow):
@@ -489,15 +507,24 @@ async def trigger_and_snapshot(root):
         store=store,
         output_dir=root / "output",
     )
+    lookup = ComfyuiLookupTool(client=client)
+    listing = await lookup.call(context, type="model", model_family="demo", query="MiaoMiao Harem")
+    model, _ = json.JSONDecoder().raw_decode(listing.partition("model=")[2])
+    assert model == model_name.split("\\")[-1]
+    assert await draw._resolve_model(
+        r"Anima\\MiaoMiao Harem Anima 2.9b", "anima", {"unet_name": [model_name]}
+    ) == (model_name, None)
+    snapshots_before = client.snapshots
     await draw.call(
         context,
         model_family="demo",
         prompt="visible prompt",
-        model="base",
+        model=model,
         lora="style",
     )
+    assert client.submitted[-1]["1"]["inputs"]["unet_name"] == model_name
     assert (
-        client.snapshots == 1
+        client.snapshots == snapshots_before + 1
         and client.submitted[-1]["2"]["inputs"]["text"] == "visible prompt"
     )
     draw.auto_trigger_words = True
