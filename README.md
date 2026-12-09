@@ -225,12 +225,14 @@ comfyui_lookup(type="lora", model_family="anima", limit=5, offset=0)
 comfyui_lookup(type="model", model_family="sdxl", limit=5)
 comfyui_lookup(type="all", query="miaomao")
 comfyui_lookup(type="clip", query="clip")
-comfyui_lookup(type="folder", folder="checkpoints", query="base")
+comfyui_lookup(type="folder", folder="diffusion_models", query="base")
 comfyui_lookup(type="model_info", query="miao miao harem.safetensors", types="LORA")
 comfyui_lookup(type="all", refresh=true)
 comfyui_lookup(type="artist", query="artist_name", source="danbooru", detail=true)
 comfyui_lookup(type="copyright", query="作品名", source="animadex", page=2)
 ```
+
+查可用底模优先用 `type=model`。冷缓存先读 ComfyUI 的模型分类，标准分类找不到指定底模时再核对加载节点。把结果里的 `model` 值直接传给 `comfyui_draw`，插件会解析成加载节点需要的模型路径。无重名时只需模型文件名，也可填写能唯一匹配的简称。按分类列文件时，`folder` 使用 ComfyUI `/models` 返回的名称，例如 `diffusion_models`、`checkpoints` 或 `text_encoders`。旧参数 `unet` 和 `clip` 仍可使用。
 
 默认每页 5 项，最多 10 项；有后续结果时返回 `next_offset`。省略家族和 `query` 时给出家族数量，`type=all` 给资源数量摘要。填写 `query` 后可省略家族按文件名跨家族搜索；`type=all` 会跨资源类别搜索。名称搜索忽略大小写与常见分隔符，找不到直接命中时返回少量近似名称并提示核对。搜索结果标明家族；选用底模或 LoRA 时仍需匹配生图工作流家族。`type=model` 表示底模。查询底模/LoRA 时可以省略 `query`，角色/画师查询仍需关键词。`type=model_info` 按文件名取单个本地模型的完整元数据（LoRA Manager sidecar 优先，回退 safetensors 头部），支持 `types="LORA"`/`"Checkpoint"` 与 `model_family` 限定；查 civitai 在线记录与官方触发词时用 `comfyui_civitai_search(mode="models" 或 "version")`。
 
@@ -238,7 +240,7 @@ comfyui_lookup(type="copyright", query="作品名", source="animadex", page=2)
 
 默认浏览结果排除未知家族；名称查询准确命中文件名或去扩展名的名称时会显示未知资源，并提示兼容性未确认。使用 `model_family="unknown"` 或 `include_unknown=true` 可查看其他未知项。未知资源不会通过近似名称自动推荐；核实后仍可显式填写完整文件名。生图与配方提交会拦截已知家族冲突，同名文件要求明确目录。规则和文件名推断依赖标注准确性，不构成模型张量结构验证。固定在工作流中的加速 LoRA 保持原设置。
 
-LoRA 名称可跨家族查询；按分类、标签和用途关键词挑选 LoRA 时需指定 `model_family`。在线元数据回退只接受文件名匹配的版本，避免直接套用搜索结果首项。升级后资源缓存会重新同步，原有离线缓存仍可回退。
+LoRA 名称可跨家族查询。查询先读取资源目录，再补齐当前页 LoRA 的触发词和用途。按分类、标签和用途关键词挑选 LoRA 时需指定 `model_family`。在线元数据回退只接受文件名匹配的版本，避免直接套用搜索结果首项。升级后资源缓存会重新同步，原有离线缓存仍可回退。
 
 
 `comfyui_draw` 与 `comfyui_recipe` 的 `lora` 使用对象数组，例如 `[{"name":"style.safetensors","strength":0.6}]`；文件名要替换成查询结果。传入数组会覆盖工作流映射的可选 LoRA 槽位；独立加速 LoRA 保持工作流原值。省略时沿用可选 LoRA 原值，传空数组关闭映射槽位。旧版字符串输入仍由运行时解析。
@@ -296,11 +298,11 @@ comfyui_lookup(type="character", query="elysia_(honkai_impact)")
 
 工作流和配方都可替换，角色或画师数据源的变动无需改节点映射。导入工作流后核对正向文本、画师和触发词三项，新自动识别的画师槽位默认追加。先前存过错误映射的档案需要在工作台重新确认，已有手工档案仍优先。
 
-首次查询下载约 1 MB 的名字 JSON。单个文件请求失败时尝试同一数据集的 CDN 地址，仍失败时保留旧索引。数据来自 [Jannchie/danbooru-tag-index](https://github.com/Jannchie/danbooru-tag-index) 的 Wiki 别名选取、人工校订与错误译名排除列表。名字选取包含 LLM 辅助，覆盖有限，不能当作完整官方角色名库。网络兜底使用 Danbooru 角色 tag / Wiki 别名元数据；外观参考来自 AnimaDex 样例，可能含默认服饰。所有结果标明来源。
+首次查询下载约 1 MB 的名字 JSON。单个文件请求失败时尝试同一数据集的 CDN 地址，仍失败时保留旧索引。数据来自 [Jannchie/danbooru-tag-index](https://github.com/Jannchie/danbooru-tag-index) 的 Wiki 别名选取、人工校订与错误译名排除列表。名字选取包含 LLM 辅助，覆盖有限，不能当作完整官方角色名库。网络兜底使用 Danbooru 角色 tag / Wiki 别名元数据；外观参考优先使用同一角色的 AnimaDex 样例，缺失时从该角色的 Danbooru Wiki 提取外观链接。结果会标明来源，外观可能含默认服饰。
 
 - `character_aliases`：可编辑别名到规范 tag 的映射，支持填写自定义外观 tag；同名可配置多行，配置优先于社区索引。
 - `character_names_file`：可指定本地 JSON 替代下载。支持 `{"hatsune_miku":{"zh_hans":"初音未来","ja":"初音ミク"}}`，或 `[{"tag":"hatsune_miku","names":["初音未来"],"appearance_tags":["aqua_hair","twintails"]}]`。
-- `character_reference_url`：默认 `https://animadex.net`，可换成本地 AnimaDex Web 服务；留空关闭外观联网查询。
+- `character_reference_url` 默认 `https://animadex.net`，可换成本地 AnimaDex Web 服务。留空关闭外观联网查询。
 - `character_cache_hours`：默认 168 小时，名字与外观缓存保存在插件数据目录的 `character_tags.json`；重启后可复用。
 - `character_lookup_timeout`：默认每阶段 6 秒；缓存命中不等待网络。缺少名字时仍可查询英文 tag，缺少外观来源时保留角色 tag。
 

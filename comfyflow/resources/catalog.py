@@ -77,17 +77,28 @@ def filter_family(names: list[str], metadata: dict, family: str, rules=None,
     return result
 
 
+def _resource_path(value: str) -> str:
+    return re.sub(r"[/\\]+", "/", str(value)).casefold()
+
+
 def exact_matches(names: list[str], query: str) -> list[str]:
-    q = str(query).replace("\\", "/").casefold()
-    full = [n for n in names if n.replace("\\", "/").casefold() == q]
+    path = _resource_path(query)
+    full = [name for name in names if _resource_path(name) == path]
     if full:
         return full
-    return [n for n in names if n.replace("\\", "/").rsplit("/", 1)[-1].casefold() == q]
+    return [name for name in names if _resource_path(name).rsplit("/", 1)[-1] == path]
+
+
+def model_argument(name: str, names: list[str]) -> str:
+    """返回可交给生图工具的模型名，只有文件名有歧义时才保留目录。"""
+    path = name.replace("\\", "/")
+    basename = path.rsplit("/", 1)[-1]
+    return basename if set(exact_matches(names, basename)) == {name} else path
 
 
 def _name_key(value: str) -> str:
     text = str(value).replace("\\", "/").casefold()
-    text = re.sub(r"\.(?:safetensors|ckpt|pt|pth|bin)$", "", text)
+    text = re.sub(r"\.(?:safetensors|ckpt|pt|pth|sft|bin|gguf)$", "", text)
     return re.sub(r"[\W_]+", "", text)
 
 
@@ -117,8 +128,10 @@ def _near_name_score(query: str, name: str) -> float:
     return max(scores)
 
 
-def filename_matches(names: list[str], query: str) -> list[tuple[str, str, float]]:
-    """Rank exact, normalized-substring, then conservative approximate filename hits."""
+def filename_matches(
+    names: list[str], query: str, *, include_near: bool = True
+) -> list[tuple[str, str, float]]:
+    """Rank exact, normalized-substring, then optional approximate filename hits."""
     names = sorted(set(names), key=str.casefold)
     exact = exact_matches(names, query)
     if exact:
@@ -126,13 +139,23 @@ def filename_matches(names: list[str], query: str) -> list[tuple[str, str, float
     normalized_query = _name_key(query)
     if not normalized_query:
         return []
-    raw_query = str(query).replace("\\", "/").casefold()
-    contained = [name for name in names if raw_query in name.replace("\\", "/").casefold()
+    raw_query = _resource_path(query)
+    directory, _, basename = raw_query.rpartition("/")
+    if directory and basename:
+        names = [name for name in names if _resource_path(name).rpartition("/")[0] == directory]
+    stem_matches = [name for name in names if explicitly_named(name, query)]
+    if stem_matches:
+        return [(name, "exact", 1.0) for name in stem_matches]
+    contained = [name for name in names if raw_query in _resource_path(name)
                  or normalized_query in _name_key(name)]
     if contained:
         return [(name, "name", 1.0) for name in sorted(
             contained, key=lambda item: (len(_name_key(item)), item.casefold())
         )]
+    if not include_near:
+        return []
+    if directory and basename:
+        normalized_query = _name_key(basename)
     near = [(name, score) for name in names
             if (score := _near_name_score(normalized_query, name)) >= 0.82]
     near.sort(key=lambda item: (-item[1], item[0].casefold()))

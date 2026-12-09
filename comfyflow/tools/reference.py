@@ -26,6 +26,7 @@ from ..resources.catalog import family_summary
 from ..resources.catalog import filename_matches
 from ..resources.catalog import filter_family
 from ..resources.catalog import metadata_for
+from ..resources.catalog import model_argument
 from ..resources.catalog import page_number
 from ..resources.catalog import resource_family
 from ..resources.catalog import selection_error
@@ -75,11 +76,16 @@ def _lora_info_summary(info: dict, detailed: bool = False) -> list[str]:
     tips = _usage_tips_text(info.get("usage_tips"))
     if tips:
         lines.append("使用建议: " + tips)
-    triggers = info.get("trusted_trigger_words", info.get("trigger_words"))
-    if triggers:
-        lines.append("触发词: " + ", ".join(str(x) for x in triggers[:12]))
-    elif detailed and info.get("trigger_words"):
-        lines.append("标签推测（仅供参考）: " + ", ".join(str(x) for x in info["trigger_words"][:12]))
+    words = info.get("trigger_words") or []
+    trusted = info.get("trusted_trigger_words")
+    if trusted is None:
+        trusted = [] if info.get("source") in {"tag_frequency", "dataset"} else words
+    if trusted:
+        lines.append("触发词: " + ", ".join(str(word) for word in trusted[:12]))
+    if detailed and info.get("source") in {"tag_frequency", "dataset"}:
+        hints = [word for word in words if word not in trusted]
+        if hints:
+            lines.append("训练标签参考: " + ", ".join(str(word) for word in hints[:12]))
     if detailed and info.get("notes"):
         lines.append("备注: " + str(info["notes"]))
     return lines
@@ -126,7 +132,7 @@ def _match_lora_resources(
 
 
 def _resource_page(client, resources, kind, query="", family="", limit=5, offset=0,
-                   include_unknown=False, detailed=False) -> str:
+                   include_unknown=False, detailed=False, *, short_model_names=True) -> str:
     all_names = resources.get("lora_name" if kind == "lora" else "unet_name") or []
     names = all_names
     meta = metadata_for(resources, kind)
@@ -150,7 +156,11 @@ def _resource_page(client, resources, kind, query="", family="", limit=5, offset
         ) if family else ""
         warning = f"；兼容性待核对: {compatibility}" if compatibility else ""
         near_note = "；近似名称，请核对" if mode == "near" else ""
-        lines.append(f"{name} [家族={found or 'unknown'}；{source}{warning}{near_note}]")
+        label = name
+        if kind == "model":
+            value = model_argument(name, names) if short_model_names else name.replace("\\", "/")
+            label = f"model={json.dumps(value, ensure_ascii=False)}"
+        lines.append(f"{label} [家族={found or 'unknown'}；{source}{warning}{near_note}]")
         if kind == "lora":
             lines.extend("  " + line[:240] for line in _lora_info_summary(meta.get(name) or {}, detailed=detailed))
     if offset + limit < len(matches):
@@ -214,7 +224,11 @@ def _all_resource_search(client, resources, query, family="", limit=5, offset=0,
     for title, name, found, source, mode, _ in shown:
         family_note = f" [家族={found}；{source}]" if found else ""
         near_note = "（近似名称，请核对）" if mode == "near" else ""
-        lines.append(f"{title}: {name}{family_note}{near_note}")
+        label = name
+        if title == "底模":
+            value = model_argument(name, resources.get("unet_name") or [])
+            label = f"model={json.dumps(value, ensure_ascii=False)}"
+        lines.append(f"{title}: {label}{family_note}{near_note}")
         if title == "LoRA":
             info = (resources.get("lora_meta") or {}).get(name) or {}
             lines.extend("  " + line[:240] for line in _lora_info_summary(info, detailed=detailed))
@@ -728,7 +742,8 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         "作品取样使用 type=character_posts；detail=true 可展开资源或取样画师作品。source=auto 优先使用角色索引或画师目录。"
         "recipe 按名称、用途或家族查已有配方，适合选用现成方案；查询不会修改配方。"
         "copyright 查询 AnimaDex 作品系列，page 指定页码。"
-        "all 查询各类资源摘要或跨类别搜索；folder 按指定 ComfyUI 目录精确查找。"
+        "查可用底模优先用 type=model，结果里的 model 值可直接传给 comfyui_draw。"
+        "all 支持跨类别搜索，folder 按指定 ComfyUI 分类列文件。"
         "refresh=true 刷新资源缓存，offset 按返回的 next_offset 翻页。"
     )
     parameters: dict = Field(default_factory=lambda: {
@@ -752,7 +767,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             },
             "folder": {
                 "type": "string",
-                "description": "type=folder 时必填，如 checkpoints/loras/clip/vae/unet/diffusion_models",
+                "description": "type=folder 时必填，填写 ComfyUI /models 注册分类，如 diffusion_models、checkpoints、loras、text_encoders、vae",
             },
             "refresh": {"type": "boolean", "description": "强制同步资源缓存，默认 false"},
             "source": {
@@ -777,33 +792,42 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
     async def _resources(self, kind: str, query: str, kwargs: dict) -> str:
         if self.client is None:
             return "查询失败：ComfyUI 未配置。"
-        refresh = _as_bool(kwargs.get("refresh"))
-        if refresh or kind == "embedding":
-            resources, _ = await self.client.list_resources(force_refresh=refresh)
-        elif not query and (kind in {"lora", "all"} or (kind == "folder" and kwargs.get("folder") == "loras")):
-            resources = await self.client.catalog_resources()
-        else:
-            resources = await self.client.generation_resources()
         family = str(kwargs.get("model_family") or "").strip()
         limit = kwargs.get("limit", 5)
         offset = kwargs.get("offset", 0)
         include_unknown = _as_bool(kwargs.get("include_unknown"))
         detailed = _as_bool(kwargs.get("detail"))
+        names = None
         if kind == "folder":
-            folder = str(kwargs.get("folder") or "").strip().lower()
+            folder = str(kwargs.get("folder") or "").strip()
             if not folder:
                 return "查询失败：type=folder 时 folder 必填。"
             names = await self.client.list_models_folder(folder)
             if names is None:
                 return f"查询失败：无法连接 ComfyUI 或目录 {folder} 不存在。"
             folder_kind = {"loras": "lora", "checkpoints": "model", "unet": "model",
-                           "diffusion_models": "model"}.get(folder)
-            if folder_kind:
-                resources = {**resources, "lora_name" if folder_kind == "lora" else "unet_name": names}
-                return _resource_page(self.client, resources, folder_kind, query, family,
-                                      limit, offset, include_unknown, detailed)
-            return self._file_page(folder, names, query, limit, offset)
-        if kind in {"lora", "all"} and query and not refresh:
+                           "diffusion_models": "model"}.get(folder.casefold())
+            if not folder_kind:
+                return self._file_page(folder, names, query, limit, offset)
+            kind = folder_kind
+
+        refresh = _as_bool(kwargs.get("refresh"))
+        if kind == "model" and not refresh:
+            if names is None:
+                resources = await self.client.generation_resources(prefer_folders=True)
+                if (query and self.client.folder_only_catalog()
+                        and not _resource_matches(self.client, resources, kind, query, family, include_unknown)):
+                    # 特殊加载器的模型可能不在标准分类里。
+                    resources = await self.client.generation_resources(force_refresh=True)
+            else:
+                resources = {"model_meta": self.client.cached_model_metadata()}
+        elif kind == "lora" or (kind == "all" and not refresh):
+            resources = await self.client.catalog_resources(force_refresh=refresh)
+        elif refresh or kind == "embedding":
+            resources, _ = await self.client.list_resources(force_refresh=refresh)
+        else:
+            resources = await self.client.generation_resources()
+        if kind == "all" and query and not refresh:
             # 文件名搜索只补全当前页；按用途搜索才读取本机目录元数据。
             matches = filename_matches(resources.get("lora_name") or [], query)
             named = [name for name, match, _ in matches if match != "near"]
@@ -819,8 +843,28 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             else:
                 resources = (await self.client.list_resources())[0] if detailed else await self.client.catalog_resources()
         if kind in {"model", "lora"}:
+            if names is not None:
+                field = "lora_name" if kind == "lora" else "unet_name"
+                resources = {**resources, field: names}
+            if kind == "lora":
+                matches = _resource_matches(self.client, resources, kind, query, family, include_unknown)
+                if not matches and family and query and detailed:
+                    # 深入按用途查不到时，再读取目录条目未提供的完整元数据。
+                    resources, _ = await self.client.list_resources()
+                    if names is not None:
+                        resources["lora_name"] = names
+                    matches = _resource_matches(self.client, resources, kind, query, family, include_unknown)
+                if not matches and query and not include_unknown:
+                    matches = _resource_matches(self.client, resources, kind, query, family, include_unknown=True)
+                start = page_number(offset)
+                stop = start + max(1, page_number(limit, 5, 10))
+                visible = [name for name, _, _ in matches[start:stop]]
+                if visible:
+                    resources = await self.client.selected_lora_metadata(
+                        resources, visible, require_trusted=True, allow_online=False,
+                    )
             return _resource_page(self.client, resources, kind, query, family,
-                                  limit, offset, include_unknown, detailed)
+                                  limit, offset, include_unknown, detailed, short_model_names=names is None)
         fields = {"model": ("unet_name", "底模"), "lora": ("lora_name", "LoRA"),
                   "clip": ("clip_name", "CLIP"), "vae": ("vae_name", "VAE"),
                   "embedding": ("embeddings", "Embedding")}

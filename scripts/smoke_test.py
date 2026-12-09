@@ -2203,20 +2203,21 @@ def test_resource_family_queries() -> None:
         },
     }
     class Client(ComfyUIClient):
-        resource_family_rules = []
         def __init__(self):
-            pass
-        async def generation_resources(self):
+            super().__init__(host="comfy", port=8188)
+
+        async def generation_resources(self, **kwargs):
             return (await self.list_resources())[0]
-
-        async def catalog_resources(self):
-            return resources
-
-        async def selected_lora_metadata(self, data, names, **kwargs):
-            return data
 
         async def list_resources(self, **kwargs):
             return resources, False
+
+        async def catalog_resources(self, force_refresh=False):
+            return resources
+
+        async def selected_lora_metadata(self, resources, names, **kwargs):
+            return resources
+
         async def list_models_folder(self, folder):
             return resources["lora_name" if folder == "loras" else "unet_name"]
 
@@ -2251,13 +2252,14 @@ def test_resource_family_queries() -> None:
         models = await lookup.call(None, type="model", model_family="sdxl")
         assert "SDXL/base" in models and "Anima/base" not in models
         named = await lookup.call(None, type="model", query="miao miao harem")
-        assert "Anima/miao_miaoHarem" in named and "家族=anima" in named
+        selector = 'model="miao_miaoHarem_anima16.safetensors"'
+        assert selector in named and "家族=anima" in named
         approximate = await lookup.call(None, type="model", query="miaomao")
-        assert "Anima/miao_miaoHarem" in approximate and "近似名称" in approximate
+        assert selector in approximate and "近似名称" in approximate
         scoped_approximate = await lookup.call(None, type="model", model_family="anima", query="miaomao")
-        assert "Anima/miao_miaoHarem" in scoped_approximate
+        assert selector in scoped_approximate
         scoped_miss = await lookup.call(None, type="model", model_family="sdxl", query="miaomao")
-        assert "Anima/miao_miaoHarem" not in scoped_miss and "无匹配项" in scoped_miss
+        assert selector not in scoped_miss and "无匹配项" in scoped_miss
         exact_unknown = await lookup.call(None, type="model", query="mystery")
         assert "mystery.safetensors" in exact_unknown and "未确认兼容性" in exact_unknown
         assert "mystery.safetensors" not in await lookup.call(None, type="model", query="mysteri")
@@ -2268,10 +2270,10 @@ def test_resource_family_queries() -> None:
         model_listing = await lookup.call(None, type="model", model_family="sdxl")
         assert "SDXL/base" in model_listing and "Anima/base" not in model_listing
         by_name = await lookup.call(None, type="all", query="miaomao")
-        assert "底模: Anima/miao_miaoHarem" in by_name and "近似名称" in by_name
+        assert f"底模: {selector}" in by_name and "近似名称" in by_name
         assert "SDXL/base" not in by_name
         direct_name = await lookup.call(None, type="model", query="miao-miao")
-        assert "Anima/miao_miaoHarem" in direct_name and "近似名称" not in direct_name
+        assert selector in direct_name and "近似名称" not in direct_name
         lora_name = await lookup.call(None, type="lora", query="stile00")
         assert "Anima/style00" in lora_name and "近似名称" in lora_name
         purpose_without_family = await lookup.call(None, type="lora", query="watercolor")
@@ -2285,6 +2287,12 @@ def test_resource_family_queries() -> None:
         draw = ComfyuiDrawTool(client=client)
         name, error = await draw._resolve_model("base", "anima")
         assert name == "Anima/base.safetensors" and error is None
+        variants = {"unet_name": ["Anima/base.safetensors", "Anima/base-v2.safetensors"]}
+        assert await draw._resolve_model("base", "anima", variants) == ("Anima/base.safetensors", None)
+        assert await draw._resolve_model("base-v2", "anima", variants) == ("Anima/base-v2.safetensors", None)
+        duplicates = {"unet_name": ["Anima/base.safetensors", "Anima/archive/base.safetensors"]}
+        name, error = await draw._resolve_model("base", "anima", duplicates)
+        assert name is None and "Anima/archive/base.safetensors" in error
         name, error = await draw._resolve_model("SDXL/base.safetensors", "anima")
         assert name is None and error
         loras, error = await draw._resolve_loras("SDXL/style.safetensors", "anima")
