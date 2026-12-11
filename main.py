@@ -31,6 +31,7 @@ for _name in tuple(sys.modules):
         sys.modules.pop(_name, None)
 
 from .comfyflow.resources.characters import CharacterTagLookup  # noqa: E402
+from .comfyflow.resources.prompt_db import PromptKnowledgeBase  # noqa: E402
 from .comfyflow.clients.animadex import AnimaDexClient  # noqa: E402
 from .comfyflow.clients.comfyui import ComfyUIClient  # noqa: E402
 from .comfyflow.clients.vision import VisionInterrogateClient  # noqa: E402
@@ -67,14 +68,6 @@ DEFAULT_TIMEOUT = 300
 DEFAULT_CACHE_TTL = 600
 DEFAULT_WORKFLOW = "anima-v3"
 
-BASIC_LLM_TOOLS = {
-    "comfyui_draw",
-    "comfyui_edit",
-    "comfyui_reverse_prompt",
-    "comfyui_recipe_draw",
-    "comfyui_lookup",
-    "comfyui_job",
-}
 # 这些工具会读取本地图片、卸载模型或清理执行缓存，
 # 默认不交给模型；需要时由管理员显式打开配置。
 LLM_UNSAFE_TOOLS = {
@@ -190,7 +183,6 @@ class ComfyUIDirectPlugin(Star):
         self._cache_days = self._cache_limit(cfg.get("image_cache_days", 7), 7)
         self._cache_max_mb = self._cache_limit(cfg.get("image_cache_max_mb", 1024), 1024)
         self._cache_task = None
-        llm_tool_mode = str(cfg.get("llm_tool_mode") or "basic").strip().lower()
         allow_llm_unsafe_tools = _as_bool(cfg.get("allow_llm_unsafe_tools", False))
         lora_manager_enabled = _as_bool(cfg.get("lora_manager_enabled", True))
         default_recipe_name = str(cfg.get("default_recipe") or "默认").strip() or "默认"
@@ -233,6 +225,31 @@ class ComfyUIDirectPlugin(Star):
             api_model=str(cfg.get("interrogate_api_model") or "").strip(),
             image_detail=str(cfg.get("interrogate_image_detail") or "high").strip(),
             timeout=float(cfg.get("interrogate_timeout") or 45.0),
+        )
+        opt_provider = str(cfg.get("prompt_optimize_provider_id") or "").strip()
+        opt_api_base = str(cfg.get("prompt_optimize_api_base") or "").strip()
+        opt_api_key = str(cfg.get("prompt_optimize_api_key") or "").strip()
+        opt_api_model = str(cfg.get("prompt_optimize_api_model") or "").strip()
+        self._optimizer_system_prompt = str(cfg.get("prompt_optimize_system_prompt") or "").strip()
+        self._optimize_use_rag = _as_bool(cfg.get("prompt_optimize_use_rag", True), default=True)
+        self._optimizer_client = (
+            VisionInterrogateClient(
+                self.context,
+                provider_id=opt_provider,
+                fallback_provider_ids=cfg.get("interrogate_fallback_provider_ids") or [],
+                thinking_effort=str(cfg.get("interrogate_thinking_effort") or "low").strip(),
+                system_prompt_override=self._optimizer_system_prompt,
+                api_base=opt_api_base,
+                api_key=opt_api_key,
+                api_model=opt_api_model,
+                timeout=float(cfg.get("interrogate_timeout") or 45.0),
+            )
+            if (opt_provider or (opt_api_base and opt_api_key and opt_api_model))
+            else None
+        )
+        self._prompt_kb = PromptKnowledgeBase(
+            data_dir,
+            custom_db_path=str(cfg.get("prompt_studio_db_path") or "").strip(),
         )
         self._builder = WorkflowBuilder(
             plugin_dir=Path(__file__).resolve().parent,
@@ -309,6 +326,10 @@ class ComfyUIDirectPlugin(Star):
         self._recipe_draw_tool.refresh_schema()
         self._reverse_prompt_tool = ComfyuiReversePromptTool(
             vision=self._vision,
+            optimizer_client=self._optimizer_client,
+            prompt_kb=self._prompt_kb,
+            use_rag=self._optimize_use_rag,
+            optimizer_system_prompt=self._optimizer_system_prompt,
             output_dir=self._output_dir,
             shared=shared,
             families=self._families,
@@ -349,9 +370,7 @@ class ComfyUIDirectPlugin(Star):
             recipe_tool,
         ]
         for t in tools:
-            if llm_tool_mode != "full" and t.name not in BASIC_LLM_TOOLS:
-                t.active = False
-            elif t.name in LLM_UNSAFE_TOOLS and not allow_llm_unsafe_tools:
+            if t.name in LLM_UNSAFE_TOOLS and not allow_llm_unsafe_tools:
                 t.active = False
         self.context.add_llm_tools(*tools)
         for t in tools:
@@ -377,6 +396,10 @@ class ComfyUIDirectPlugin(Star):
                 auto_trigger_words=bool(cfg.get("auto_lora_trigger_words", False)),
                 edit_workflows=self._edit_workflows,
                 vision_client=self._vision,
+                optimizer_client=self._optimizer_client,
+                prompt_kb=self._prompt_kb,
+                optimize_use_rag=self._optimize_use_rag,
+                optimizer_system_prompt=self._optimizer_system_prompt,
             )
         except Exception as e:
             logger.error(f"[ComfyUIDirect] WebUI 接口注册失败: {e}")
@@ -388,8 +411,8 @@ class ComfyUIDirectPlugin(Star):
             logger.warning(f"[ComfyUIDirect] 启动预热失败: {e}")
 
         logger.info(
-            f"[ComfyUIDirect] 已加载 v2.4.0 | ComfyUI: {self._client.base_url} "
-            f"| 模型家族: {self._families.catalog()} | 工具模式: {llm_tool_mode} | 数据目录: {data_dir}"
+            f"[ComfyUIDirect] 已加载 | ComfyUI: {self._client.base_url} "
+            f"| 模型家族: {self._families.catalog()} | 数据目录: {data_dir}"
         )
 
     def _initialize_family_data(
@@ -564,4 +587,6 @@ class ComfyUIDirectPlugin(Star):
         await self._civitai.close()
         await self._animadex.close()
         await self._vision.close()
+        if self._optimizer_client is not None:
+            await self._optimizer_client.close()
         logger.info("[ComfyUIDirect] 已卸载，连接已关闭")

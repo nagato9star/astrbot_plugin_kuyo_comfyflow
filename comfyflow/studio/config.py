@@ -47,11 +47,16 @@ def refresh_config_options(config: Any, builder: Any, store: Any) -> None:
     family_names = sorted({str(row.get("name") or "").strip() for row in generation if row.get("name")})
 
     family_items = schema["model_families"]["templates"]["family"]["items"]
-    edit_items = schema["edit_families"]["templates"]["edit_family"]["items"]
+    edit_items = (
+        schema["edit_families"]["templates"]["edit_family"]["items"]
+        if "edit_families" in schema
+        else None
+    )
     edit_workflow_items = schema["edit_workflows"]["templates"]["edit_workflow"]["items"]
     mapping_items = schema["workflow_node_mappings"]["templates"]["mapping"]["items"]
     _select_options(family_items["workflow"], workflows, [r.get("workflow") for r in generation])
-    _select_options(edit_items["workflow"], workflows, [r.get("workflow") for r in editing], optional=True)
+    if edit_items is not None:
+        _select_options(edit_items["workflow"], workflows, [r.get("workflow") for r in editing], optional=True)
     _select_options(
         edit_workflow_items["workflow"],
         workflows,
@@ -102,7 +107,8 @@ def refresh_config_options(config: Any, builder: Any, store: Any) -> None:
             "items": items,
         }
 
-    _select_options(edit_items["model_family"], family_names, [r.get("model_family") for r in editing])
+    if edit_items is not None:
+        _select_options(edit_items["model_family"], family_names, [r.get("model_family") for r in editing])
     if "default_workflow" in schema:
         _select_options(schema["default_workflow"], workflows, [config.get("default_workflow")])
     if "default_recipe" in schema:

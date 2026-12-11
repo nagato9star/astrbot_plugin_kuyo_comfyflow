@@ -734,17 +734,9 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
 
     name: str = "comfyui_lookup"
     description: str = (
-        "查询角色/画师规范词、作品系列、本机底模/LoRA/CLIP/VAE/Embedding及已保存配方。"
-        "model/lora 可用单个名称关键词搜索；查角色 LoRA 时直接复制角色结果的名称关键词，不拼接中英文名。按用途挑选 LoRA 时填写生图家族，"
-        "结果包含用途、推荐权重和已知触发词。选用文件名与家族须匹配生图工作流。"
-        "model_info 按文件名取单个本地模型的完整元数据（标题/作者/标签/触发词/使用建议），civitai 在线记录用 comfyui_civitai_search。"
-        "看到已命名角色，先用 type=character、query=用户原文查身份和外观，例如 query=爱丽速子；无需自行翻译。外观缺失时不要猜。画师按查询返回的画师词原样写入 artist。"
-        "作品取样使用 type=character_posts；detail=true 可展开资源或取样画师作品。source=auto 优先使用角色索引或画师目录。"
-        "recipe 按名称、用途或家族查已有配方，适合选用现成方案；查询不会修改配方。"
-        "copyright 查询 AnimaDex 作品系列，page 指定页码。"
-        "查可用底模优先用 type=model，结果里的 model 值可直接传给 comfyui_draw。"
-        "all 支持跨类别搜索，folder 按指定 ComfyUI 分类列文件。"
-        "refresh=true 刷新资源缓存，offset 按返回的 next_offset 翻页。"
+        "查询角色/画师规范词、作品系列、本机底模/LoRA/CLIP/VAE/Embedding、单个模型元数据(model_info)及已保存配方(recipe)。"
+        "查角色传用户原名(type=character，不自译)；查本机 LoRA/底模按用途挑选时填 model_family，返回文件名、推荐权重和触发词；"
+        "在线 Civitai 用 comfyui_civitai_search。"
     )
     parameters: dict = Field(default_factory=lambda: {
         "type": "object",
@@ -758,7 +750,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             },
             "query": {
                 "type": "string",
-                "description": "角色查外观时传用户说的原名，不翻译也不补作品；画师传用户给的名字。其他查询传资源名或用途关键词。",
+                "description": "角色查外观时传用户说的原名，不翻译也不补作品；画师传目标画师名（用户指定或待核实的画师名）。其他查询传资源名或用途关键词。",
             },
             "types": {
                 "type": "string",

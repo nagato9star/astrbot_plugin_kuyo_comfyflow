@@ -189,11 +189,9 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
 
 
 _RECIPE_DRAW_DESC = (
-    "使用已经实验并保存好的配方快捷生成新图片，完成后直接发送到当前会话；修改现有图片使用 comfyui_edit。"
-    "prompt 必填，可主动选择符合用户需求的已保存配方；需要了解用途先用 comfyui_lookup(type=recipe)。省略 recipe 使用配置的默认配方。"
-    "配方保存底模、LoRA、画幅和采样参数，并通过 model family 使用当前配置的工作流。"
-    "使用 LoRA 时应携带已知触发词；优先沿用配方中已生效的触发词，已知缺失时补入本次 prompt，不假设工作流内置 LoRA 会自动补词。"
-    "本工具用于复用固定方案；需要自由选择底模、LoRA 或采样参数时调用 comfyui_draw。"
+    "用已保存配方快捷生图并发送（需自由换底模/LoRA/比例时改用 comfyui_draw，改图用 comfyui_edit）。"
+    "先用 comfyui_lookup(type=recipe) 确认契合配方，省略 recipe 用默认配方。"
+    "简短描述推荐先用 comfyui_reverse_prompt(mode=optimize) 润色审阅后再填 prompt，禁空洞画质词。"
     + _ASYNC_GENERATION_HINT
 )
 
@@ -210,7 +208,7 @@ class ComfyuiRecipeDrawTool(FunctionTool[AstrAgentContext]):
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "本次要画的内容，必填；会写入配方所属家族工作流的主提示词槽位",
+                    "description": "本次要画的内容，必填；写入配方所属家族工作流主提示词槽位。禁止用空洞画质词凑数，简短需求推荐先调用 comfyui_reverse_prompt(mode=optimize) 润色审阅后再填入",
                 },
                 "recipe": {
                     "type": "string",
@@ -219,7 +217,7 @@ class ComfyuiRecipeDrawTool(FunctionTool[AstrAgentContext]):
                 "size": {
                     "type": "string",
                     "enum": ["portrait", "landscape", "square", "same"],
-                    "description": "可选的临时画幅方向；省略时完整沿用配方",
+                    "description": "可选的临时画幅方向；可根据构图需要主动调整或省略沿用配方",
                 },
                 "seed": {
                     "type": "number",

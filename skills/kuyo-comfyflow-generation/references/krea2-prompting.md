@@ -1,25 +1,27 @@
-# Krea 2 提示词写法
+# Krea 2 提示词与美学导演写法
 
-适用：生图家族 `krea2` 或使用 Krea 2 权重的工作流。此家族通常使用自然语言提示词，不套用 Anima 的标签顺序。
+适用：生图家族 `krea2` 或使用 Krea 2 权重的工作流。此家族以完整、连贯的自然语言画面描写为主，不套用 Danbooru 机械逗号词序。
 
-## 写作方法
+## 写作方法与导演扩写准则
 
-- 用自然语言描述画面。Krea 官方指南认为短提示词也能出图，细节充分的提示词通常更能明确控制结果。
-- 根据用户给出的内容逐步补足：主体与动作、发生场景、主体关系和位置、构图/镜头、光线、媒介或风格、背景和颜色。选择对当前画面有用的项目即可。
-- 保留用户指定的主体、动作、颜色和空间关系。提示词已经具体时，只整理表达；短提示词可以适度明确主体、场景和构图，避免凭空增加道具、人物或剧情。
-- 用户指定照片、插画、3D、复古印刷等媒介时保留该媒介。风格选择应服务用户描述，不要自动追加一串互相冲突的审美词。
-- 图片中需要出现文字时，把精确文案放在引号中。不要改写用户给出的品牌名、拼写或大小写。
-- 可用清楚的场景 brief 组织长提示词，例如主体、环境、机位、光线和材质。不要为了显得详细而重复同义形容词。
+- **忠实锁 vs 导演扩写**：
+  - 用户已经给出具体外观、服装、机位、场景与氛围时，忠实保留全部约束并理顺语序；
+  - 用户只给了一句简短需求（如“画一个红背景前的蓝发女孩”“来张复古街头少女”）时，**不要只扔出一句干瘪短句**。应在保留用户核心意象的前提下，主动策划构图机位、光影明暗对比、人物微动态、眼神焦点、服装材质与环境空气感（注意不要擅自强行添加用户没要的新角色或跑偏剧情）。
+- **六维结构（自然语言成段或流畅多句）**：
+  1. **媒介与整体影调**：明确画风或摄影感（如电影剧照、35mm 胶片、精致厚涂数字插画、复古印刷），统一质感词，不堆互相矛盾的风格。
+  2. **构图与镜头机位**：指定景别与视角（`three-quarter cowboy shot`, `low-angle view`, `over-the-shoulder`, `shallow depth of field`），避免千篇一律的平视证件照大头。
+  3. **主体与微动作**：保留用户的年龄、身份、发色、服饰细节，写清手部动作、姿态重心与微表情（如衣角被风撩起、指尖轻搭帽檐、眼神若有所思望向画外）。
+  4. **主光与色彩脚本**：写清光源方向、阴影深浅与冷暖对比（如左侧冷青霓虹与右侧暖琥珀侧逆光、夕阳穿过百叶窗的斜影），而不是笼统写“good lighting”。
+  5. **空间纵深与环境材质**：点出前景虚化/中景互动/背景氛围（雨后湿润反光地面、微尘光柱、织物褶皱与金属玻璃反光）。
+  6. **图内文字**：确实需要文字时用英文双引号原样保留大小写与拼写；无要求时不硬塞无关招牌或水印。
+- **克制重复**：把词力花在具体的光学、材质和动作描写上，不要堆叠同义空词（`masterpiece, 8k, ultra detailed`）。
+- **画幅匹配**：主动根据构图选用 `size` / `aspect_ratio`（如全身或竖向情绪照用 `portrait` / `3:4`，电影横景用 `landscape` / `16:9`）。
 
-## 示例
+## 示例对比
 
-用户：「红色背景前的蓝发女孩，电影感。」
-
-可整理为：`A blue-haired young woman in a dark jacket, standing against a vivid red studio backdrop, three-quarter portrait, direct gaze, cinematic side lighting with soft shadow falloff, detailed digital illustration`
-
-实际调用时保留用户指定的年龄/角色身份等细节；示例中的具体服装只用于展示句式，不代表默认添加。
+- **干瘪直译（避免）**：`A blue-haired girl in front of a red background, cinematic.`
+- **导演扩写**：`A cinematic digital illustration in a moody retro anime aesthetic, three-quarter cowboy shot from a slightly low angle. A young woman with wind-tousled cobalt-blue hair and sharp amber eyes stands in front of a deep crimson studio backdrop, wearing an oversized charcoal wool coat slipped slightly off one shoulder over a crisp white shirt. She turns her torso sideways and looks back over her shoulder with a calm, unreadable half-smile, one hand tucked loosely into her pocket while stray hair strands catch the light. Dramatic warm tungsten rim lighting carves out her silhouette from the left against rich cool shadows across the backdrop, with soft shallow depth of field and subtle painterly brushwork.`
 
 ## 来源
 
-- Krea 官方模型仓库的 [Prompting guidelines](https://github.com/krea-ai/krea-2/blob/main/docs/prompting.md)：建议自然语言；长而具体的描述有帮助，短提示词同样可用；渲染文字时使用引号。
-- Krea 官方 [prompt expansion guidance](https://github.com/krea-ai/krea-2/blob/main/docs/expansion.txt)：优先忠实保留用户内容，按主体、情境、构图、光线和风格扩写；细节不足时避免发明与请求无关的对象；已充分描述时轻度润色。
+- Krea 官方仓库：[Prompting guidelines](https://github.com/krea-ai/krea-2/blob/main/docs/prompting.md) 与 [prompt expansion guidance](https://github.com/krea-ai/krea-2/blob/main/docs/expansion.txt)。
