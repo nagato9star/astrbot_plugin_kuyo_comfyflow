@@ -1,37 +1,37 @@
-# Anima 提示词写法
+# Anima 提示词写法与审美增强参考
 
-适用：生图家族为 `anima`，特别是配置 `prompt_style=danbooru` 的工作流。家族配置和具体工作流中的提示词格式优先。
+适用：生图家族 `anima`（如 `prompt_style=danbooru` 的工作流）。家族配置、具体工作流槽位以及 [提示词组装与美学导演指南](anima/scenario/prompt-assembly.md) 优先；深层 SFW/NSFW 标签库见 [资料目录](anima/index.md)。
 
-当前聊天 bot 的任务、输出字段及前置规则见 [场景入口](anima/index.md)。这里保留模型层面的简要说明；原教程的独立脚本角色、禁画师/光线和强制直视规则不覆盖当前场景说明。
+## 核心审美原则（避免干瘪标签与大头证件照）
 
-## 写作方法
+- **Anima 专长是动漫插画、角色设计、二次元光影表现与叙事构图**。不要用 `photorealistic, 3d render, skin pores` 把它往三次元照片方向拉。
+- **不要只给 3–5 个词交差**：虽然 Anima 训练过 tag dropout（不必强凑固定 48 个词），但对于简短需求，提示词必须同时交代清楚 **构图机位、动作重心与视线、服装材质状态、空间纵深（前景/中景/远景）以及明确的主次光影与色彩氛围**。
+- **优先使用明确、可控的构图与光线词**：
+  - **机位打破呆板**：除明确要求正面头像外，按画面需要选用 `cowboy shot`, `full body`, `wide shot`, `from below`, `from above`, `dutch angle`, `over shoulder`, `foreshortening`, `body leaning forward`, `looking back`。
+  - **光影与氛围拉满质感**：在 Kuyo ComfyFlow 通用工作流中，**鼓励写入光影与氛围词**（如 `backlighting, rim light, dappled sunlight, dramatic shadows, warm indoor lighting, neon glow, volumetric lighting, lens flare, shallow depth of field, bokeh, wind-blown hair`），无需受早年私人脚本教程的“禁光令”束缚。
 
-- Anima 面向动漫、角色设计、插画和其他非写实艺术图。不要默认把它引导成照片写实风格。
-- 优先使用简洁的 Danbooru 风格标签。可按以下语义顺序组织：质量/元信息/年份/安全标签，人物数量与类别，角色名，作品名，画师，普通外观与场景标签。官方模型卡说明各组内部顺序可以调整。
-- 先写主体数量、角色和作品，再写动作、表情、发型、服饰、道具、背景、构图与光线。只挑能表达用户要求的标签；训练使用随机标签 dropout，无需把每个可推断细节都塞进提示词。
-- **多人场景处理**：Anima官方特别强调多人物交互时不能只列出名字，必须显式紧随外观描述（`If you just list off character names with no description of appearance, the model can get confused`）。对于多人互动和体位细节，纯Danbooru标签容易混淆归属，此时应当在后方补充一段简洁连贯的自然语言来明确具体谁对谁做了什么动作、谁在什么位置。
-- **画风与二次元渲染**：Anima是纯动漫插画模型，避免使用写真向或3D词汇。多人物NSFW动作时，优先采用规范的体位标签搭配清晰的主谓宾自然语言补充。
-- 画师标签必须以 `@` 开头。用户点名画师时，优先通过 `comfyui_lookup(type="artist")` 查规范名称；查不到时写可观察到的画面风格，不要编造 artist tag。
-- 质量与元信息标签按需要选择。模型卡列出人类质量标签（如 `best quality`）和审美分数标签（如 `score_8`）；它们可以单独使用、组合使用或省略。不要无理由堆叠整串质量标签。
-- 区分具体版本：Base 可使用质量与分数标签；官方 Aesthetic 版本建议省略 `score_*`，不能把 Base 的质量串机械复制过去。第三方微调与 Turbo LoRA 工作流以实测为准。
-- 描述文字、排版、复杂场景或非动漫插画时，可补充一段简洁自然语言。官方模型卡还提到 `ye-pop`、`deviantart` 数据集标签用于相应的非动漫训练 caption；只有明确采用这种 caption 模式时才放在提示词第一行。
-- Anima 的文字渲染能力有限。用户要求可读文字时保留原文并缩短内容；避免承诺长段文字会准确呈现。
+## 语法与排序
 
-## 示例结构
+- 优先采用简洁英文小写的 Danbooru 风格标签（`score_*`、`@画师` 与特定 LoRA trigger 保持原样）。
+- 推荐语义顺序（靠前权重更高）：
+  `人数/安全元信息 → 角色与作品 → @画师（若不用独立 artist 槽位） → 发色瞳色外貌锚点 → 服饰/材质/穿戴状态 → 核心动作/交互/体位 → 表情与视线 → 景别与机位 → 场景前景与环境 → 光影色调与光学质感 → 末尾自然语言关系补充`
+- **质量与版本区分**：
+  - Base / 经典混合流工作流通常已内置 `masterpiece, best quality, score_9...` 质量节点，无需在正文盲目重复堆砌；
+  - 若使用官方 Aesthetic 微调底模，注意很多实测建议省略 `score_*`，改用 `very aesthetic, highres` 或自然描述光影质感。
+- **多人互动与复杂关系（关键）**：
+  - 只堆两个角色名必然导致特征错乱。必须在每个角色名后紧跟简短外观短语（如 `character_a with pink hair and red eyes, character_b with black hair and blue eyes`）；
+  - 涉及谁压着谁、谁抓着谁、多层构图遮挡或特定 NSFW 动作归属时，**务必在所有 tag 末尾追加 1–2 句简洁英文自然语言短句**写清主谓宾和空间位置。
+- **文字提示**：Anima 对长文本渲染能力有限；如需画短标语或招牌，保持极简原文并用引号括起，避免承诺大段清晰排版。
 
-`best quality, year 2025, safe, 1girl, <角色名>, <作品名>, @<已核实画师>, short dark hair, amber eyes, sailor uniform, looking over shoulder, seaside at sunset, medium shot, warm rim light`
+## 示例对比
 
-示例中的占位内容要由用户要求或工具查询结果替换。缺少角色、作品或画师信息时省略对应标签。
+- **反面（呆板、无导演感）**：`1girl, silver hair, school uniform, cafe, looking at viewer`
+- **正面（有构图、光影、交互与空气感）**：
+  `1girl, solo, silver hair, wind-blown hair, twin braids, amber eyes, unbuttoned blazer, white dress shirt, plaid skirt, sitting by rain-streaked cafe window, chin resting on hand, stirring iced coffee, sidelong glance, gentle thoughtful expression, cowboy shot, slightly from above, foreground blurred porcelain cup, warm tungsten interior lamp contrasting with cool blue rainy street bokeh outside, rim light on hair, shallow depth of field, late afternoon light filtering through raindrops on the window glass`
 
-## 场景与风格实验
+## 风格、画师与工作流说明
 
-- 想画带环境的插画时，明确人物在做什么、与哪个场景物件交互，再写镜头与光线。仅写 `upper body, looking at viewer` 容易收敛到大头肖像；加更多质量词并不能替代构图描述。
-- 原生画师标签与 LoRA 专属触发词分开处理。`@` 前缀本身不能证明某个字符串是模型原生支持的画师；自定义风格 token 应与对应 LoRA 一起保存。
-- 比较风格时固定种子、内容、尺寸和采样参数。选出候选后再换种子与场景，分别检查构图、脸和手、光影、背景、材质以及提示词遵循程度。一次成功只能证明该测试画面，不能证明通用稳定性。
-- 两段采样模板可能使用不同的模型分支。不要因为第一段加载了风格 LoRA 就默认第二段也会使用它；检查实际连接，并保留固定加速 LoRA、第二段 CFG 与采样器。插件映射只选需要覆盖的节点。
-- 通过实时资源与配方目录选择当前安装可用的组合；模型、LoRA、触发词和参数以本次部署及工作流配置为准。
-
-## 来源与适用范围
-
-- 官方 Anima 模型卡：[circlestone-labs/Anima](https://huggingface.co/circlestone-labs/Anima)，Prompting 与 Tag order、质量标签、画师标签、标签 dropout 和非动漫数据集部分。
-- 模型卡描述的是它所对应的 Anima checkpoint。若已安装权重或工作流带有更具体的提示词约定，以本地工作流配置为准。
+- 画师标签以 `@` 开头，先通过 `comfyui_lookup(type="artist")` 核对规范词；找不到时不编造，改为具体笔触/媒介词或查询兼容的 Style LoRA。
+- 原生 `@画师` 与 LoRA 触发词严格区分：选用任何 LoRA（含工作流内预设 LoRA）时，均需从查询结果或用户说明中取回准确 `trigger_words` 并保留原格式。
+- 两段采样模板的第二段可能接加速 LoRA（如 Turbo）和独立低 CFG，不要默认两段共用同一风格分支或手动乱改固定加速节点。
+- 更多参考：[官方 Anima 模型卡](https://huggingface.co/circlestone-labs/Anima)。

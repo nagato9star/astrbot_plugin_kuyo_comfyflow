@@ -20,6 +20,8 @@ from ..clients.comfyui import (
 )
 from ..clients.vision import VisionInterrogateClient
 from ..resources.interrogate import reverse_prompt
+from ..resources.prompt_db import PromptKnowledgeBase
+from ..resources.prompt_optimizer import optimize_prompt
 from ..storage.images import save_image
 from ..tools.common import _as_bool, _resolve_allowed_image_paths
 from ..resources.catalog import selection_error
@@ -128,6 +130,10 @@ class StudioApi:
         auto_trigger_words: bool = False,
         edit_workflows: EditWorkflowRegistry | None = None,
         vision_client: VisionInterrogateClient | None = None,
+        optimizer_client: VisionInterrogateClient | None = None,
+        prompt_kb: PromptKnowledgeBase | None = None,
+        optimize_use_rag: bool = True,
+        optimizer_system_prompt: str = "",
     ) -> None:
         self.client = client
         self.builder = builder
@@ -140,6 +146,10 @@ class StudioApi:
         self.families = families
         self.edit_workflows = edit_workflows
         self.vision_client = vision_client
+        self.optimizer_client = optimizer_client
+        self.prompt_kb = prompt_kb
+        self.optimize_use_rag = optimize_use_rag
+        self.optimizer_system_prompt = optimizer_system_prompt
         self.profiles = profiles
         self.config_defaults = config_defaults or {}
         self.auto_trigger_words = auto_trigger_words
@@ -969,6 +979,75 @@ class StudioApi:
             logger.error(f"[ComfyUIDirect] Studio 提示词反推失败: {exc}")
             return _json({"ok": False, "error": str(exc)}, 502)
 
+    async def optimize_prompt_api(self) -> Any:
+        data = await _body()
+        idea = str(data.get("idea") or data.get("prompt") or "").strip()
+        if not idea:
+            return _json({"ok": False, "error": "请提供要优化的画面想法（idea）"}, 400)
+        style = str(data.get("style") or "auto").strip().lower()
+        if style not in {"auto", "danbooru", "natural"}:
+            return _json({"ok": False, "error": "style 仅支持 auto、danbooru 或 natural"}, 400)
+        language = str(data.get("language") or "auto").strip().lower()
+        model_family = str(data.get("model_family") or "").strip()
+        trigger_words = str(data.get("trigger_words") or "").strip()
+        artist_hint = str(data.get("artist_hint") or "").strip()
+        aspect_hint = str(data.get("aspect_hint") or "").strip()
+        focus = str(data.get("focus") or "").strip()
+        use_rag = _as_bool(data.get("use_rag", self.optimize_use_rag), default=self.optimize_use_rag)
+        client = self.optimizer_client if (self.optimizer_client and self.optimizer_client.is_configured()) else self.vision_client
+        try:
+            result = await optimize_prompt(
+                idea=idea,
+                model_family=model_family,
+                style=style,
+                language=language,
+                trigger_words=trigger_words,
+                artist_hint=artist_hint,
+                aspect_hint=aspect_hint,
+                focus=focus,
+                use_rag=use_rag,
+                families=self.families,
+                client=client,
+                kb=self.prompt_kb,
+                system_prompt_override=self.optimizer_system_prompt,
+            )
+            return _json({"ok": True, **result})
+        except ValueError as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:
+            logger.error(f"[ComfyUIDirect] Studio 提示词优化失败: {exc}")
+            return _json({"ok": False, "error": str(exc)}, 502)
+
+    async def prompt_db_stats(self) -> Any:
+        if self.prompt_kb is None:
+            return _json({"ok": True, "ready": False, "artists": 0, "tags": 0, "lexicon": 0})
+        stats = await asyncio.to_thread(self.prompt_kb.stats)
+        return _json({"ok": True, **stats})
+
+    async def prompt_db_search(self) -> Any:
+        if self.prompt_kb is None:
+            return _json({"ok": True, "lexicon": [], "tags": [], "artists": []})
+        query = _query("q")
+        scope = _query("scope") or "all"
+        try:
+            limit = int(_query("limit") or 20)
+        except ValueError:
+            limit = 20
+        res = await asyncio.to_thread(self.prompt_kb.search, query, scope, limit)
+        return _json({"ok": True, **res})
+
+    async def prompt_db_sync(self) -> Any:
+        if self.prompt_kb is None:
+            return _json({"ok": False, "error": "本地词库未初始化"}, 400)
+        data = await _body()
+        force = _as_bool(data.get("force", False))
+        try:
+            stats = await asyncio.to_thread(self.prompt_kb.sync_all, force)
+            return _json({"ok": True, "stats": stats})
+        except Exception as exc:
+            logger.error(f"[ComfyUIDirect] 同步提示词词库失败: {exc}")
+            return _json({"ok": False, "error": str(exc)}, 502)
+
 
 def register_web_apis(
     context,
@@ -987,6 +1066,10 @@ def register_web_apis(
     auto_trigger_words: bool = False,
     edit_workflows: EditWorkflowRegistry | None = None,
     vision_client: VisionInterrogateClient | None = None,
+    optimizer_client: VisionInterrogateClient | None = None,
+    prompt_kb: PromptKnowledgeBase | None = None,
+    optimize_use_rag: bool = True,
+    optimizer_system_prompt: str = "",
 ) -> None:
     if store is None or output_dir is None:
         logger.error("[ComfyUIDirect] WebUI 缺少 recipe store，跳过注册")
@@ -1007,6 +1090,10 @@ def register_web_apis(
         auto_trigger_words=auto_trigger_words,
         edit_workflows=edit_workflows,
         vision_client=vision_client,
+        optimizer_client=optimizer_client,
+        prompt_kb=prompt_kb,
+        optimize_use_rag=optimize_use_rag,
+        optimizer_system_prompt=optimizer_system_prompt,
     )
     routes = [
         ("/status", api.status, ["GET"], "ComfyUI 状态"),
@@ -1032,6 +1119,10 @@ def register_web_apis(
         ("/generate", api.generate_poll, ["GET"], "轮询试跑结果"),
         ("/generate/interrupt", api.interrupt, ["POST"], "中断试跑"),
         ("/interrogate", api.interrogate, ["POST"], "反推图片提示词"),
+        ("/prompt/optimize", api.optimize_prompt_api, ["POST"], "优化扩展提示词"),
+        ("/prompt/db/stats", api.prompt_db_stats, ["GET"], "提示词词库统计"),
+        ("/prompt/db/search", api.prompt_db_search, ["GET"], "搜索提示词词库"),
+        ("/prompt/db/sync", api.prompt_db_sync, ["POST"], "同步提示词词库"),
         ("/history", api.list_history, ["GET"], "插件生成历史"),
     ]
     for path, handler, methods, desc in routes:

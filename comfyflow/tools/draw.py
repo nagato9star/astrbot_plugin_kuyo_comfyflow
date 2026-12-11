@@ -42,12 +42,10 @@ from .reference import _match_lora_resources
 
 
 _DRAW_DESC = (
-    "从文字生成新图片并发送；需要修改现有图片时使用 comfyui_edit。model_family、prompt 必填，提示词遵循家族 prompt_style。"
-    "省略可选参数沿用工作流。可按画风、角色、服饰或效果需求主动用 comfyui_lookup 查询并选用 LoRA；"
-    "可用 aspect_ratio 和 megapixels 覆盖画幅比例与目标像素，工作流没有分辨率选择器时按当前画布像素量换算宽高；"
-    "按用途、类别或标签查询资源时传 model_family；完整已知文件名可跨家族查找。使用前核对资源与当前家族兼容，并采用返回的文件名、推荐权重和已知触发词。"
-    "使用 LoRA 时应带上已知触发词，沿用工作流内置 LoRA 也不能假设会自动补词；已知触发词填写 trigger_words，工作流没有独立触发词输入时自动并入正向 prompt，正文已含的词不重复添加。未知触发词先查询，不编造。"
-    "复用配方用 comfyui_recipe_draw。"
+    "文生图并发送（改图用 comfyui_edit，复用配方用 comfyui_recipe_draw）。"
+    "简短创意推荐先调用 comfyui_reverse_prompt(mode=optimize, idea=..., model_family=...) 润色审阅后再填入；"
+    "严禁堆砌 beautiful face/detailed eyes/best quality/masterpiece 等空词凑数，prompt 须写具体外观、动作视线、景别机位、场景层次与光影。"
+    "未要求换画风时省略 artist 保留默认底味；用 LoRA 时带上已知触发词（trigger_words）。"
     + _ASYNC_GENERATION_HINT
 )
 
@@ -64,90 +62,68 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "要画的内容，必填。根据所选模型家族的 prompt_style 组织提示词",
+                    "description": "画面内容，必填。遵循家族 prompt_style；禁空洞画质词，简短想法先用 comfyui_reverse_prompt(mode=optimize) 润色",
                 },
                 "model_family": {
                     "type": "string",
-                    "description": "模型家族，必填。只能填写配置中公开的家族名；插件据此选择对应工作流",
+                    "description": "模型家族，必填",
                 },
                 "model": {
                     "type": "string",
-                    "description": "用户指定底模时填写模型名，或直接照填 comfyui_lookup 返回的 model 值。插件会解析完整路径。",
+                    "description": "指定底模时填写 comfyui_lookup 返回的 model 值",
                 },
                 "lora": {
-                    **_lora_array_schema("按实际需求用 comfyui_lookup 查询并选用 LoRA，传对象数组，可附推荐 strength，并带上已知触发词。按工作流映射顺序覆盖可选槽位，独立加速 LoRA 保留。省略沿用工作流，空数组关闭可选 LoRA；旧版字符串调用仍兼容"),
+                    **_lora_array_schema("兼容 LoRA 数组，如 [{\"name\":\"xxx.safetensors\",\"strength\":0.7}]；省略沿用工作流，[] 关闭可选 LoRA"),
                 },
                 "size": {
                     "type": "string",
                     "enum": ["portrait", "landscape", "square", "same"],
-                    "description": "portrait竖图 landscape横图 square方图。用户没提画幅就不要填",
+                    "description": "画幅方向（全身/立绘用 portrait，宽景/多人用 landscape）",
                 },
                 "aspect_ratio": {
                     "type": "string",
-                    "description": "设置画幅比例，例如 1:1、16:9；有分辨率选择器时写入选择器，否则按当前画布像素量换算宽高；用户没指定时沿用工作流",
-                },
-                "megapixels": {
-                    "type": "number",
-                    "minimum": 0.1,
-                    "maximum": 64,
-                    "description": "设置目标百万像素数，例如 1.0；无分辨率选择器时按当前画幅比例换算宽高（Qwen Image 2.1 原生 2K 方图约 4.0）。用户没指定时沿用工作流",
+                    "description": "画幅比例，如 3:4、16:9；省略沿用工作流",
                 },
                 "artist": {
                     "type": "string",
-                    "description": "画师风格串。可根据用户期望的画风主动选择有依据的规范画师标签；仅在家族支持画师/tag 提示词时使用，未知名称先用 comfyui_lookup(type=artist) 核实；用户明确不指定画师时不填",
+                    "description": "画师串（仅 anima 等标签家族且需换画风时填已核实 @画师；默认省略保留底味）",
                 },
                 "artist_mode": {
                     "type": "string",
                     "enum": ["append", "replace"],
-                    "description": "只要填写 artist 就明确指定。额外加画师传 append，明确换成指定画师传 replace。省略时按工作流映射。",
-                },
-                "quality": {
-                    "type": "string",
-                    "description": "画质词。用户没要求画质就不要填",
+                    "description": "填 artist 时指定：叠加传 append，替换传 replace",
                 },
                 "negative": {
                     "type": "string",
-                    "description": "不要出现的东西。用户没说就不要填",
+                    "description": "增量负向排除词（如纯二次元排 3d, realistic）；无额外需求省略",
                 },
                 "trigger_words": {
                     "type": "string",
-                    "description": "使用 LoRA 时应同步填写其已知触发词，包括沿用工作流内置的 LoRA，无需用户另外提出。从 lookup/civitai_search 返回值或用户提供的信息中取用，保留原始格式，多个用逗号分隔；没有独立触发词输入时插件会将正文缺少的词并入正向 prompt。查询仍未提供时不编造，可省略并继续使用 LoRA",
+                    "description": "已选 LoRA 的已知触发词（逗号分隔）；未知不编造",
                 },
                 "steps": {
                     "type": "number",
-                    "description": "采样步数。用户说更精细/更快/改步数才填",
+                    "description": "采样步数；仅需调整时填",
                 },
                 "cfg": {
                     "type": "number",
-                    "description": "CFG。用户明确说改才填",
+                    "description": "CFG 引导强度；仅需调整时填",
                 },
                 "width": {
                     "type": "number",
-                    "description": "精确宽度；用户指定像素尺寸时填写",
+                    "description": "精确宽度像素（指定尺寸或 MOSS Layout 时填）",
                 },
                 "height": {
                     "type": "number",
-                    "description": "精确高度；用户指定像素尺寸时填写",
-                },
-                "sampler_name": {
-                    "type": "string",
-                    "description": "采样器；仅在用户指定或明确需要调整时填写",
-                },
-                "scheduler": {
-                    "type": "string",
-                    "description": "调度器；仅在用户指定或明确需要调整时填写",
-                },
-                "denoise": {
-                    "type": "number",
-                    "description": "降噪强度 0 到 1；仅在需要调整时填写",
+                    "description": "精确高度像素（指定尺寸或 MOSS Layout 时填）",
                 },
                 "seed": {
                     "type": "number",
-                    "description": "种子。用户要复现某张图才填，否则不填",
+                    "description": "复现种子；省略随机",
                 },
                 "save_as": {
                     "type": "string",
-                    "description": "用户说记住这套/存成某某时，填新配方名",
+                    "description": "需要记住本次参数时填新配方名",
                 },
             },
             "required": ["model_family", "prompt"],

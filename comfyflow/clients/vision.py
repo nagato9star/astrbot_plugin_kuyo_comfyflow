@@ -197,6 +197,12 @@ class VisionInterrogateClient:
             return self.api_base
         return f"{self.api_base}/chat/completions"
 
+    def _direct_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
     async def _call_direct_api(
         self,
         *,
@@ -233,10 +239,7 @@ class VisionInterrogateClient:
             body["reasoning_effort"] = self.thinking_effort
 
         endpoint = self._direct_endpoint()
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._direct_headers()
         last_error: Exception | None = None
         for attempt in range(self.max_retries):
             try:
@@ -365,6 +368,158 @@ class VisionInterrogateClient:
                 errors.append(str(exc))
 
         message = "；".join(errors) or "视觉模型调用失败"
+        if isinstance(last_exc, VisionRefusalError):
+            raise VisionRefusalError(message) from last_exc
+        raise RuntimeError(message) from last_exc
+
+    async def _call_direct_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int = 1024,
+    ) -> tuple[str, str]:
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_prompt})
+
+        body: dict[str, Any] = {
+            "model": self.api_model,
+            "messages": messages,
+            "max_tokens": max(128, int(max_tokens)),
+        }
+        if temperature is not None:
+            body["temperature"] = float(temperature)
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        if self.thinking_effort:
+            body["reasoning_effort"] = self.thinking_effort
+
+        endpoint = self._direct_endpoint()
+        headers = self._direct_headers()
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries):
+            try:
+                resp = await self.http.post(endpoint, headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+                text = _extract_openai_content(data)
+                if text:
+                    return text, f"direct:{self.api_model}"
+                last_error = RuntimeError("直连文本 API 返回空文本")
+            except VisionRefusalError:
+                raise
+            except Exception as exc:
+                if _is_moderation_error(exc):
+                    raise VisionRefusalError(f"直连文本 API 触发内容审核拦截（{self.api_model}）: {exc}") from exc
+                last_error = exc
+                if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
+                    break
+            await asyncio.sleep(self.retry_delay * (2**attempt))
+        raise RuntimeError(f"直连文本 API 调用失败（{self.api_model}）: {last_error}") from last_error
+
+    async def _call_astrbot_text(
+        self,
+        provider_ids: list[str],
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[str, str]:
+        if self.astrbot_context is None or not hasattr(self.astrbot_context, "llm_generate"):
+            raise RuntimeError("当前运行环境缺少 AstrBot llm_generate 接口。")
+        extra_kwargs: dict[str, Any] = {}
+        if self.thinking_effort:
+            extra_kwargs["reasoning_effort"] = self.thinking_effort
+
+        last_error: Exception | None = None
+        for idx, provider_id in enumerate(provider_ids):
+            if idx > 0:
+                logger.info(f"[ComfyUIDirect] 提示词优化切换回落模型: {provider_id}")
+            for attempt in range(self.max_retries):
+                try:
+                    resp = await self.astrbot_context.llm_generate(
+                        chat_provider_id=provider_id,
+                        prompt=user_prompt,
+                        system_prompt=system_prompt or None,
+                        **extra_kwargs,
+                    )
+                    text = _clean_text(getattr(resp, "completion_text", "")) if resp else ""
+                    if text:
+                        if _looks_like_refusal_text(text):
+                            last_error = VisionRefusalError(f"提示词模型 {provider_id} 拒答: {text[:120]}")
+                            break
+                        return text, f"provider:{provider_id}"
+                    last_error = RuntimeError(f"提示词模型 {provider_id} 返回空响应")
+                except VisionRefusalError as exc:
+                    last_error = exc
+                    break
+                except Exception as exc:
+                    if _is_moderation_error(exc):
+                        last_error = VisionRefusalError(f"提示词模型 {provider_id} 触发内容审核拦截: {exc}")
+                        break
+                    last_error = exc
+                    if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
+                        break
+                await asyncio.sleep(self.retry_delay * (2**attempt))
+        if isinstance(last_error, VisionRefusalError):
+            raise last_error
+        raise RuntimeError(
+            f"AstrBot 提示词模型调用失败（已尝试 {len(provider_ids)} 个候选）: {last_error}"
+        ) from last_error
+
+    async def complete_text(
+        self,
+        *,
+        system_prompt: str = "",
+        user_prompt: str = "",
+        json_mode: bool = False,
+        temperature: float | None = None,
+        max_tokens: int = 1024,
+    ) -> tuple[str, str]:
+        """纯文本子代理调用（支持云端 OpenAI/DeepSeek 兼容直连 API 与 AstrBot Provider 回落）。"""
+        direct_ready = self.has_direct_api()
+        provider_ids = self.resolve_provider_candidates()
+        if not direct_ready and not provider_ids:
+            raise ValueError(
+                "未配置提示词子代理模型：请在插件配置中设置「提示词优化/反推模型」"
+                "或填写云端直连 API（api_base / api_key / api_model）。"
+            )
+
+        errors: list[str] = []
+        last_exc: Exception | None = None
+        if direct_ready:
+            try:
+                return await self._call_direct_text(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    json_mode=json_mode,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except Exception as exc:
+                last_exc = exc
+                errors.append(str(exc))
+                if not provider_ids:
+                    if isinstance(exc, VisionRefusalError):
+                        raise
+                    raise RuntimeError(str(exc)) from exc
+                logger.warning(f"[ComfyUIDirect] 直连文本 API 失败，尝试回落 AstrBot Provider: {exc}")
+
+        if provider_ids:
+            try:
+                return await self._call_astrbot_text(
+                    provider_ids,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+            except Exception as exc:
+                last_exc = exc
+                errors.append(str(exc))
+
+        message = "；".join(errors) or "提示词子代理调用失败"
         if isinstance(last_exc, VisionRefusalError):
             raise VisionRefusalError(message) from last_exc
         raise RuntimeError(message) from last_exc

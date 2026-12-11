@@ -1,79 +1,82 @@
 {
-  "_conn_section": {
-    "description": "=== 连接 ===",
+  "_section_connection": {
+    "description": "=== 一、ComfyUI 连接与队列 ===",
     "type": "text",
     "invisible": true
   },
   "comfyui_host": {
     "type": "string",
     "default": "127.0.0.1",
-    "hint": "ComfyUI 主机 IP（默认本机 127.0.0.1；局域网/ZeroTier 填对应地址）",
-    "description": "ComfyUI 服务地址 IP，可按实际环境自填"
+    "description": "ComfyUI 服务地址",
+    "hint": "填写本机 IP（127.0.0.1）或局域网 / ZeroTier 地址，不带 http:// 和端口。"
   },
   "comfyui_port": {
     "type": "int",
     "default": 8188,
-    "hint": "ComfyUI 服务端口，默认 8188"
+    "description": "ComfyUI 服务端口",
+    "hint": "默认 8188。"
   },
   "comfyui_timeout": {
     "type": "int",
     "default": 300,
+    "description": "单次出图等待上限（秒）",
     "slider": {
       "min": 60,
       "max": 1800,
       "step": 30
     },
-    "hint": "单次结果等待窗口（秒）。后台队列在等待窗口超时后继续跟踪原任务；工作台可用原 prompt_id 继续查询。"
+    "hint": "超过该时间仍未完成时会在后台继续追踪，不会丢任务。"
   },
-  "generation_queue_limit": {
-    "type": "int",
-    "default": 32,
-    "description": "生成队列容量",
-    "hint": "插件最多接收多少个排队、生成、回收或待通知的任务；队列满时直接返回提示。"
+  "comfyui_request_timeout": {
+    "type": "float",
+    "default": 15.0,
+    "description": "普通 API 请求超时（秒）",
+    "hint": "拉取模型清单、查询历史与下载图片的超时时间。"
   },
-  "generation_queue_concurrency": {
-    "type": "int",
-    "default": 1,
-    "description": "同时跟踪的生成任务数",
-    "slider": {"min": 1, "max": 4, "step": 1},
-    "hint": "默认按顺序执行。提高数值会提前向 ComfyUI 提交更多任务；实际 GPU 并行能力由 ComfyUI 决定。"
+  "comfyui_events_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "启用 WebSocket 实时事件",
+    "hint": "开启后实时监听执行进度与完成状态，断开时自动回退 HTTP 轮询。"
   },
   "generation_notify_llm": {
     "type": "bool",
     "default": true,
-    "description": "完成后调用 LLM 回复",
-    "hint": "图片发送后唤醒 AstrBot 主 Agent，沿用原对话人格和历史，并遵循分段与清理插件。群聊尚无对话记录时仍会回复。通知只允许文本，不重复生图或发图。关闭时，成功出图使用随机简短回复，异常保留实际状态。对话已切换或删除时不写入新对话。"
+    "description": "出图完成后唤醒 AI 自然接话",
+    "hint": "开启后，图片发出时会沿用当前人设自然接话；关闭则发一句随机简短提示。"
   },
   "generation_notify_timeout": {
     "type": "int",
     "default": 60,
-    "description": "完成通知的 LLM 超时（秒）",
-    "hint": "LLM 超时或失败时发送简短结果通知，继续遵循分段与清理设置；已生成图片仍会交付。"
+    "description": "完成接话 LLM 超时（秒）",
+    "hint": "超时后自动改用简短兜底文案，不影响图片发送。"
   },
-  "model_cache_ttl": {
+  "generation_queue_concurrency": {
     "type": "int",
-    "default": 600,
+    "default": 1,
+    "description": "并发跟踪任务数",
     "slider": {
-      "min": 0,
-      "max": 3600,
-      "step": 60
+      "min": 1,
+      "max": 4,
+      "step": 1
     },
-    "hint": "资源清单刷新间隔（秒），0 表示每次刷新。生图复用单次请求快照；LoRA 元数据在后台补全，选中的文件按需查询。"
+    "hint": "单卡环境建议保持 1，按顺序出图更稳定。"
   },
-  "lora_manager_enabled": {
-    "type": "bool",
-    "default": true,
-    "hint": "复用 ComfyUI LoRA Manager 的分类、标签、用途说明、推荐权重和触发词；未安装时自动跳过"
+  "generation_queue_limit": {
+    "type": "int",
+    "default": 32,
+    "description": "队列最大任务数",
+    "hint": "允许同时排队的任务上限，超出时直接提示队列已满。"
   },
-  "_family_section": {
-    "description": "=== 生图、编辑图与配方 ===",
+  "_section_families": {
+    "description": "=== 二、模型家族、编辑路由与配方 ===",
     "type": "text",
     "invisible": true
   },
   "model_families": {
     "type": "template_list",
-    "description": "生图家族与工作流",
-    "hint": "先在 Workflow Studio 工作流页导入生图工作流，再给每个家族选择工作流。家族名是暴露给 LLM 的稳定路由名；修改后重载插件生效。",
+    "description": "生图模型家族（核心路由）",
+    "hint": "先在 Workflow Studio 导入工作流，再在这里给每个家族绑定工作流与提示词风格。修改后重载插件生效。",
     "obvious_hint": true,
     "templates": {
       "family": {
@@ -81,24 +84,19 @@
         "items": {
           "name": {
             "type": "string",
-            "description": "生图家族名",
+            "description": "家族名",
             "default": "",
-            "hint": "暴露给 LLM 的稳定名称，例如 anima、krea2、flux；须唯一，重复时保留第一条"
+            "hint": "AI 选择生图路线时使用的名称，例如 anima、moss、krea2、qwen。"
           },
           "workflow": {
             "type": "string",
-            "description": "生图工作流",
+            "description": "绑定工作流",
             "default": "",
-            "hint": "从插件数据目录已导入的工作流中选择；多个家族可以共用一张工作流。导入新工作流后重新打开此配置页"
-          },
-          "edit_workflow": {
-            "type": "string",
-            "default": "",
-            "invisible": true,
-            "hint": "旧配置兼容；新配置请使用独立编辑工作流路由"
+            "hint": "从已导入的工作流中选择；导入新工作流后重新打开配置页即可看到。"
           },
           "prompt_style": {
             "type": "string",
+            "description": "提示词风格",
             "default": "auto",
             "options": [
               "auto",
@@ -107,15 +105,16 @@
             ],
             "labels": [
               "自动判断",
-              "Danbooru 标签串",
-              "自然语言"
+              "Danbooru 标签串（Anima/Illustrious）",
+              "自然语言（MOSS/Qwen/Krea2）"
             ],
-            "hint": "提示 LLM 用哪种提示词风格：anima/illustrious 系选标签串，krea/flux/qwen 系选自然语言，不确定选自动判断"
+            "hint": "决定提示词语法与副代理的优化模板。"
           },
           "description": {
             "type": "string",
+            "description": "适用场景说明",
             "default": "",
-            "hint": "简短说明适合的画面或用途，会随家族名一起暴露给 LLM，帮它选对家族"
+            "hint": "简短告诉 AI 这个家族擅长画什么（例如“二次元动漫插画”“写实摄影与文字排版”）。"
           }
         }
       }
@@ -126,177 +125,36 @@
         "name": "anima",
         "workflow": "anima-v3",
         "prompt_style": "danbooru",
-        "description": "动漫标签提示词"
+        "description": "二次元动漫插画与角色立绘"
       }
     ]
   },
   "edit_workflows": {
     "type": "template_list",
-    "description": "独立编辑工作流路由",
-    "hint": "编辑工作流独立于生图家族。每条记录为 LLM 提供一个 edit_workflow 名称，并选择本地导入的工作流；也可在 Workflow Studio 的工作流页创建和绑定。",
+    "description": "图片编辑工作流路由",
+    "hint": "配置后自动开放 comfyui_edit 改图工具；每个路由对应一张含 LoadImage 和编辑提示词节点的工作流。",
     "obvious_hint": true,
     "templates": {
       "edit_workflow": {
-        "name": "编辑工作流",
+        "name": "编辑路由",
         "items": {
           "name": {
             "type": "string",
-            "description": "编辑路由名",
+            "description": "路由名",
             "default": "",
-            "hint": "暴露给 LLM 的独立编辑路由名，例如 qwen-edit；无需在生图家族中创建同名项"
+            "hint": "例如 qwen-edit，供 AI 改图时选择。"
           },
           "workflow": {
             "type": "string",
-            "description": "编辑工作流",
+            "description": "绑定编辑工作流",
             "default": "",
-            "hint": "从本地已导入工作流中选择；需包含来源图片 LoadImage 和编辑提示词节点"
+            "hint": "从已导入的编辑工作流中选择。"
           },
           "description": {
             "type": "string",
-            "description": "路由说明",
+            "description": "用途说明",
             "default": "",
-            "hint": "说明这条编辑工作流适合哪些编辑任务，帮助 LLM 在多个路由中选择"
-          }
-        }
-      }
-    },
-    "default": []
-  },
-  "edit_families": {
-    "type": "template_list",
-    "description": "旧版编辑图家族配置（兼容）",
-    "invisible": true,
-    "hint": "旧版配置兼容项。新配置请使用独立编辑工作流路由。",
-    "obvious_hint": true,
-    "templates": {
-      "edit_family": {
-        "name": "编辑图家族",
-        "items": {
-          "model_family": {
-            "type": "string",
-            "description": "对应生图家族",
-            "default": "",
-            "hint": "选择上方已配置的家族，例如 qwen；新添加生图家族后先保存并重载插件，才能在这里的下拉框中选择"
-          },
-          "workflow": {
-            "type": "string",
-            "description": "编辑图工作流",
-            "default": "",
-            "hint": "选择已导入的图片编辑工作流；应包含 LoadImage 与编辑提示词节点"
-          }
-        }
-      }
-    },
-    "default": []
-  },
-  "workflow_node_mappings": {
-    "type": "template_list",
-    "description": "工作流节点映射（配置优先）",
-    "hint": "按工作流手动指定机器人可以修改的节点。节点填写纯 ID（如 478）或“ID — 节点类型 — 标题”。只要添加了该工作流条目，留空槽位就保持未映射；配置优先于 Workflow Studio 档案和自动检测，修改后重载插件生效。",
-    "obvious_hint": true,
-    "templates": {
-      "mapping": {
-        "name": "工作流节点映射",
-        "items": {
-          "workflow": {
-            "type": "string",
-            "default": "",
-            "hint": "工作流模板名，须与模型家族中的 workflow 完全一致"
-          },
-          "prompt": {
-            "type": "string",
-            "default": "",
-            "hint": "主提示词节点 ID（必填）"
-          },
-          "source_image": {
-            "type": "string",
-            "default": "",
-            "hint": "编辑来源图片的 LoadImage 节点 ID；使用编辑工作流时必填"
-          },
-          "source_images": {
-            "type": "string",
-            "default": "",
-            "hint": "多图编辑时按顺序填写 LoadImage 节点 ID，以逗号分隔；顺序对应工作流 images.image_1、images.image_2 等输入"
-          },
-          "resolution": {
-            "type": "string",
-            "default": "",
-            "hint": "可选编辑 resolution 输入节点 ID；0 表示保留参考图尺寸"
-          },
-          "custom_size": {
-            "type": "string",
-            "default": "",
-            "hint": "可选编辑 custom_size 开关节点 ID；启用后由工作流使用分辨率选择器画布"
-          },
-          "model": {
-            "type": "string",
-            "default": "",
-            "hint": "底模加载节点 ID（允许机器人换底模时填写）"
-          },
-          "loras": {
-            "type": "string",
-            "default": "",
-            "hint": "可选 LoRA 节点 ID；Anima 应映射 Power Loader，不要映射独立加速节点"
-          },
-          "size": {
-            "type": "string",
-            "default": "",
-            "hint": "画面宽高节点 ID"
-          },
-          "aspect_ratio": {
-            "type": "string",
-            "default": "",
-            "hint": "T2I 分辨率选择器的 aspect_ratio 输入节点 ID"
-          },
-          "megapixels": {
-            "type": "string",
-            "default": "",
-            "hint": "T2I 分辨率选择器的 MP 目标输入节点 ID"
-          },
-          "sampler": {
-            "type": "string",
-            "default": "",
-            "hint": "主采样节点 ID（必填）"
-          },
-          "sampler_2": {
-            "type": "string",
-            "default": "",
-            "hint": "双采样第二段节点 ID；留空时保持第二段独立参数"
-          },
-          "negative": {
-            "type": "string",
-            "default": "",
-            "hint": "负向提示词节点 ID"
-          },
-          "artist": {
-            "type": "string",
-            "default": "",
-            "hint": "画师风格节点 ID"
-          },
-          "quality": {
-            "type": "string",
-            "default": "",
-            "hint": "画质词节点 ID"
-          },
-          "trigger_words": {
-            "type": "string",
-            "default": "",
-            "hint": "LoRA 触发词节点 ID"
-          },
-          "clip": {
-            "type": "string",
-            "default": "",
-            "hint": "CLIP 加载节点 ID"
-          },
-          "vae": {
-            "type": "string",
-            "default": "",
-            "hint": "VAE 加载节点 ID"
-          },
-          "guidance": {
-            "type": "string",
-            "default": "",
-            "hint": "FluxGuidance 等引导强度节点 ID"
+            "hint": "说明适合哪些改图任务（如局部换装、换背景、多图融合）。"
           }
         }
       }
@@ -306,302 +164,222 @@
   "default_recipe": {
     "type": "string",
     "default": "默认",
-    "hint": "用户只说「画一张」时 comfyui_recipe_draw 用的配方名；在 Workflow Studio 静态配方列表点「设为默认」自动写入，也可直接填配方名"
+    "description": "默认快捷配方名",
+    "hint": "调用 comfyui_recipe_draw 未指定配方时使用；在 Workflow Studio 点「设为默认」会自动同步到这里。"
   },
-  "_tool_section": {
-    "description": "=== LLM 工具 ===",
-    "type": "text",
-    "invisible": true
-  },
-  "llm_tool_mode": {
-    "type": "string",
-    "default": "basic",
-    "options": [
-      "basic",
-      "full"
-    ],
-    "labels": [
-      "基础（画图 + 查词）",
-      "完整（开放诊断工具）"
-    ],
-    "hint": "basic 暴露 comfyui_draw / comfyui_recipe_draw / comfyui_lookup / comfyui_job；配置独立编辑工作流后还会暴露 comfyui_edit。full 额外开放服务端队列、模型信息等诊断工具，其中高风险工具仍需打开下方开关"
-  },
-  "allow_llm_unsafe_tools": {
-    "type": "bool",
-    "default": false,
-    "hint": "允许 LLM 上传本地文件到 ComfyUI、释放显存和删除配方。默认关闭；确有需要再开"
-  },
-  "node_slots": {
-    "type": "object",
-    "invisible": true,
-    "description": "告诉插件：工作流里哪个格子写用户的话、哪个出图、哪个换底模。选好后机器人就不会填错。导入工作流后选项会刷新，重载插件生效。不会用的格子留空即可。",
-    "items": {
-      "prompt": {
-        "type": "string",
-        "default": "",
-        "hint": "用户要画的内容写到哪（必选）"
-      },
-      "model": {
-        "type": "string",
-        "default": "",
-        "hint": "底模写到哪（想让机器人换模型就选）"
-      },
-      "loras": {
-        "type": "string",
-        "default": "",
-        "hint": "LoRA 写到哪"
-      },
-      "size": {
-        "type": "string",
-        "default": "",
-        "hint": "画面宽高写到哪"
-      },
-      "sampler": {
-        "type": "string",
-        "default": "",
-        "hint": "出图采样写到哪（步数/精细程度，必选）。双采样时选第一段"
-      },
-      "sampler_2": {
-        "type": "string",
-        "default": "",
-        "hint": "双采样第二段写到哪（可留空；映射后才同步步数和种子，共享外联节点会自然联动）"
-      },
-      "negative": {
-        "type": "string",
-        "default": "",
-        "hint": "不要出现的东西写到哪（可留空）"
-      },
-      "artist": {
-        "type": "string",
-        "default": "",
-        "hint": "画师风格写到哪（可留空）"
-      },
-      "quality": {
-        "type": "string",
-        "default": "",
-        "hint": "画质词写到哪（可留空）"
-      },
-      "trigger_words": {
-        "type": "string",
-        "default": "",
-        "hint": "LoRA 触发词写到哪（可留空）"
-      },
-      "clip": {
-        "type": "string",
-        "default": "",
-        "hint": "换文本编码器（Flux/Krea/Qwen 等独立 CLIP 的模型才需要，可留空）"
-      },
-      "vae": {
-        "type": "string",
-        "default": "",
-        "hint": "换 VAE（模型用独立 VAE 时才需要，可留空）"
-      },
-      "guidance": {
-        "type": "string",
-        "default": "",
-        "hint": "FluxGuidance 之类的引导值节点（可留空）"
-      }
-    }
-  },
-  "_lookup_section": {
-    "description": "=== 查询源 ===",
-    "type": "text",
-    "invisible": true
-  },
-  "danbooru_base_url": {
-    "type": "string",
-    "default": "https://danbooru.donmai.us",
-    "obvious_hint": true,
-    "description": "danbooru API 文档：https://danbooru.donmai.us/wiki_pages/help:api",
-    "hint": "danbooru 接口地址，国内可换可用镜像；官方 API 文档 https://danbooru.donmai.us/wiki_pages/help:api（可点击链接见 Workflow Studio 侧栏「相关链接」）"
-  },
-  "gelbooru_base_url": {
-    "type": "string",
-    "default": "https://gelbooru.com",
-    "obvious_hint": true,
-    "description": "gelbooru DAPI 文档：https://gelbooru.com/index.php?page=help&topic=dapi",
-    "hint": "gelbooru 接口地址（镜像可换）；DAPI 文档 https://gelbooru.com/index.php?page=help&topic=dapi（可点击链接见 Workflow Studio 侧栏）"
-  },
-  "civitai_api_key": {
-    "type": "string",
-    "default": "",
-    "obvious_hint": true,
-    "description": "API Key 获取：https://civitai.com/user/account（镜像站路径相同）",
-    "hint": "civitai API Key（可选，以你的身份调用）：获取 https://civitai.com/user/account，镜像站路径相同；API 参考 https://github.com/civitai/civitai/wiki/REST-API-Reference（可点击链接见 Workflow Studio 侧栏）"
-  },
-  "_legacy_defaults_section": {
-    "description": "=== 旧版兼容默认值（有配方后以配方为准） ===",
-    "type": "text",
-    "invisible": true
-  },
-  "default_artist": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "hint": "默认画师串（如 (@名字:1.2)），留空用模板原值；用于迁移旧配置到默认配方；日常画师参数请保存在配方中"
-  },
-  "default_quality": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "hint": "默认质量词（如 masterpiece, best quality, score_9），留空用模板原值"
-  },
-  "default_trigger_words": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "hint": "默认 lora 触发词（如 @f1f,@deadpuritystyle），留空用模板原值"
-  },
-  "default_negative_prompt": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "hint": "默认负向提示词，留空用模板原值"
-  },
-  "default_model": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "hint": "没有配方时的兜底底模。有配方后以配方为准"
-  },
-  "default_lora": {
+  "workflow_node_mappings": {
     "type": "template_list",
-    "invisible": true,
-    "description": "默认 LoRA 列表：可添加多条，按顺序映射 Power Lora Loader 插槽 lora_1..lora_N；每条含文件名与权重",
+    "description": "手动节点槽位映射（可选，优先级最高）",
+    "hint": "一般直接用 Workflow Studio 图形界面点选即可；仅在需要手动锁定某张工作流的节点 ID 时才在这里填写。",
     "templates": {
-      "lora": {
-        "name": "LoRA",
+      "mapping": {
+        "name": "工作流节点映射",
         "items": {
-          "name": {
+          "workflow": {
             "type": "string",
+            "description": "工作流名",
             "default": "",
-            "hint": "LoRA 文件名，需与 ComfyUI models/loras 下的相对路径一致"
+            "hint": "须与模型家族中的工作流名一致。"
           },
-          "strength": {
-            "type": "float",
-            "default": 0.8,
-            "slider": {
-              "min": 0,
-              "max": 1.5,
-              "step": 0.05
-            },
-            "hint": "权重，常用 0.5~1.0"
+          "prompt": {
+            "type": "string",
+            "description": "主提示词节点",
+            "default": "",
+            "hint": "必填，填写节点 ID。"
+          },
+          "source_image": {
+            "type": "string",
+            "description": "单图编辑来源节点",
+            "default": "",
+            "hint": "编辑工作流的 LoadImage 节点 ID。"
+          },
+          "source_images": {
+            "type": "string",
+            "description": "多图编辑来源节点",
+            "default": "",
+            "hint": "按顺序填多个 LoadImage 节点 ID，逗号分隔。"
+          },
+          "resolution": {
+            "type": "string",
+            "description": "编辑缩放 resolution 节点",
+            "default": ""
+          },
+          "custom_size": {
+            "type": "string",
+            "description": "编辑 custom_size 节点",
+            "default": ""
+          },
+          "model": {
+            "type": "string",
+            "description": "底模节点",
+            "default": ""
+          },
+          "loras": {
+            "type": "string",
+            "description": "LoRA 节点",
+            "default": "",
+            "hint": "Anima 建议映射 Power Lora Loader，不要映射固定加速 LoRA。"
+          },
+          "size": {
+            "type": "string",
+            "description": "宽高画布节点",
+            "default": ""
+          },
+          "aspect_ratio": {
+            "type": "string",
+            "description": "比例选择器节点",
+            "default": ""
+          },
+          "megapixels": {
+            "type": "string",
+            "description": "像素量选择器节点",
+            "default": ""
+          },
+          "sampler": {
+            "type": "string",
+            "description": "主采样器节点",
+            "default": ""
+          },
+          "sampler_2": {
+            "type": "string",
+            "description": "第二段采样器节点",
+            "default": ""
+          },
+          "negative": {
+            "type": "string",
+            "description": "负向提示词节点",
+            "default": ""
+          },
+          "artist": {
+            "type": "string",
+            "description": "画师风格节点",
+            "default": ""
+          },
+          "quality": {
+            "type": "string",
+            "description": "画质词节点",
+            "default": ""
+          },
+          "trigger_words": {
+            "type": "string",
+            "description": "LoRA 触发词节点",
+            "default": ""
+          },
+          "clip": {
+            "type": "string",
+            "description": "CLIP 节点",
+            "default": ""
+          },
+          "vae": {
+            "type": "string",
+            "description": "VAE 节点",
+            "default": ""
+          },
+          "guidance": {
+            "type": "string",
+            "description": "引导强度节点",
+            "default": ""
           }
         }
       }
     },
     "default": []
   },
-  "default_steps": {
+  "resource_family_rules": {
+    "type": "template_list",
+    "description": "底模 / LoRA 家族归类规则（可选）",
+    "hint": "当某些模型放在自定义子目录导致识别不出家族时，可用通配符（如 Anima/*）强制归类。",
+    "templates": {
+      "rule": {
+        "name": "归类规则",
+        "items": {
+          "family": {
+            "type": "string",
+            "description": "归属家族",
+            "default": "anima"
+          },
+          "kind": {
+            "type": "string",
+            "description": "资源类型",
+            "default": "all",
+            "options": [
+              "all",
+              "model",
+              "lora"
+            ],
+            "labels": [
+              "底模与 LoRA",
+              "仅底模",
+              "仅 LoRA"
+            ]
+          },
+          "pattern": {
+            "type": "string",
+            "description": "路径通配符",
+            "default": "Anima/*",
+            "hint": "支持 * 和 ?，忽略大小写与斜杠方向。"
+          }
+        }
+      }
+    },
+    "default": []
+  },
+  "lora_manager_enabled": {
+    "type": "bool",
+    "default": true,
+    "description": "读取 ComfyUI LoRA Manager 元数据",
+    "hint": "开启后自动复用 LoRA 的分类、用途说明、推荐权重和触发词；未安装时自动跳过。"
+  },
+  "auto_lora_trigger_words": {
+    "type": "bool",
+    "default": false,
+    "description": "自动补全 LoRA 已记录触发词",
+    "hint": "开启后，未手填 trigger_words 时自动将已核实触发词写入触发词槽位。"
+  },
+  "model_cache_ttl": {
     "type": "int",
-    "invisible": true,
-    "default": 0,
+    "default": 600,
+    "description": "模型清单缓存时间（秒）",
     "slider": {
       "min": 0,
-      "max": 100,
-      "step": 1
+      "max": 3600,
+      "step": 60
     },
-    "hint": "默认采样步数，0=用模板原值"
+    "hint": "0 表示每次实时刷新；默认 600 秒减少重复查询。"
   },
-  "default_cfg": {
-    "type": "float",
-    "invisible": true,
-    "default": 0,
-    "slider": {
-      "min": 0,
-      "max": 20,
-      "step": 0.5
-    },
-    "hint": "默认 CFG，0=用模板原值"
+  "allow_llm_unsafe_tools": {
+    "type": "bool",
+    "default": false,
+    "description": "允许 AI 调用高权限管理操作",
+    "hint": "开启后允许 AI 上传本地文件、释放 ComfyUI 显存及删除已保存配方；日常建议关闭。"
   },
-  "default_sampler_name": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "options": [
-      "",
-      "er_sde",
-      "euler",
-      "euler_ancestral",
-      "dpmpp_2m",
-      "dpmpp_2m_sde",
-      "dpmpp_3m_sde",
-      "dpmpp_sde",
-      "ddim",
-      "uni_pc",
-      "lcm"
-    ],
-    "hint": "默认采样器，留空=用模板原值"
-  },
-  "default_scheduler": {
-    "type": "string",
-    "invisible": true,
-    "default": "",
-    "options": [
-      "",
-      "normal",
-      "karras",
-      "exponential",
-      "sgm_uniform",
-      "simple",
-      "beta"
-    ],
-    "hint": "默认调度器，留空=用模板原值"
-  },
-  "default_denoise": {
-    "type": "float",
-    "invisible": true,
-    "default": 0,
-    "slider": {
-      "min": 0,
-      "max": 1,
-      "step": 0.05
-    },
-    "hint": "默认降噪强度 0~1，0=用模板原值"
-  },
-  "default_width": {
-    "type": "int",
-    "invisible": true,
-    "default": 0,
-    "hint": "默认图片宽度，0=用模板原值"
-  },
-  "default_height": {
-    "type": "int",
-    "invisible": true,
-    "default": 0,
-    "hint": "默认图片高度，0=用模板原值"
-  },
-  "default_workflow": {
-    "type": "string",
-    "default": "anima-v3",
-    "hint": "旧版兼容项；model_families 为空时作为兜底工作流",
-    "invisible": true
-  },
-  "_interrogate_section": {
-    "description": "=== 提示词反推 (VLM) ===",
+  "_section_prompt_agent": {
+    "description": "=== 三、提示词优化与反推（云端副代理） ===",
     "type": "text",
     "invisible": true
   },
   "interrogate_provider_id": {
-    "description": "反推视觉模型",
     "type": "string",
     "default": "",
+    "description": "副代理云端模型（优化 + 反推共用）",
+    "obvious_hint": true,
     "_special": "select_provider",
-    "hint": "用于 comfyui_reverse_prompt 视觉反推。留空则自动回退 AstrBot 全局图片描述模型（default_image_caption_provider_id）。"
+    "hint": "供 comfyui_reverse_prompt 做提示词优化和图片反推。留空时自动使用 AstrBot 全局图片描述模型。"
   },
   "interrogate_fallback_provider_ids": {
-    "description": "反推视觉模型回落",
     "type": "list",
     "items": {
       "type": "string"
     },
     "default": [],
+    "description": "副代理回落模型列表",
     "_special": "select_providers",
-    "hint": "主反推视觉模型失败或限流时按顺序切换这些提供商。"
+    "hint": "主模型限流、失败或触发审核拒答时，按顺序自动切换。"
   },
   "interrogate_thinking_effort": {
-    "description": "反推思考强度",
     "type": "string",
+    "default": "low",
+    "description": "副代理思考强度",
     "options": [
       "",
       "low",
@@ -614,207 +392,220 @@
       "中",
       "高"
     ],
-    "default": "low",
-    "hint": "透传 reasoning_effort 给 OpenAI/DeepSeek 兼容视觉模型；反推建议设为低，减少等待耗时。"
+    "hint": "透传 reasoning_effort 给支持的云端模型；建议选低以加快出词速度。"
   },
-  "interrogate_system_prompt": {
-    "description": "自定义反推系统提示词（可选）",
-    "type": "text",
+  "prompt_optimize_use_rag": {
+    "type": "bool",
+    "default": true,
+    "description": "提示词优化启用本地二次元词库 RAG",
+    "obvious_hint": true,
+    "hint": "纯轻量 SQLite 检索（不跑模型、不占显存），将命中的二次元双语词典与 Danbooru 标签注入云端副代理。"
+  },
+  "prompt_studio_db_path": {
+    "type": "string",
     "default": "",
-    "hint": "留空使用内置客观视觉索引模板（按 style 自动切换）；非空时覆盖内置系统提示词，便于针对特定模型微调语气与输出约束。"
+    "description": "本地二次元词库 studio.db 路径（可选）",
+    "hint": "可直接填已有的 studio.db 路径（如 D:\\ai\\comfy-prompt-studio\\studio.db）直接复用；留空则使用插件数据目录，可通过 Studio 接口一键同步。"
   },
   "interrogate_api_base": {
-    "description": "直连 Vision API 地址（可选）",
     "type": "string",
     "default": "",
-    "hint": "不想依赖 AstrBot Provider 时可直接填 OpenAI/DeepSeek 兼容基地址，例如 https://api.deepseek.com/v1。需同时填写 api_key 与 model。"
+    "description": "直连云端 API 地址（可选，覆盖 Provider）",
+    "hint": "不想走 AstrBot Provider 时填写 OpenAI/DeepSeek 兼容基地址，例如 https://api.deepseek.com/v1（需同时填 Key 和模型名）。"
   },
   "interrogate_api_key": {
-    "description": "直连 Vision API Key（可选）",
     "type": "string",
     "default": "",
-    "hint": "直连 Vision API 使用的 Bearer Key；留空则只走上方 AstrBot 视觉模型。"
+    "description": "直连云端 API Key（可选）",
+    "hint": "直连 API 的 Bearer Key；留空则使用上方 AstrBot Provider。"
   },
   "interrogate_api_model": {
-    "description": "直连 Vision 模型名（可选）",
     "type": "string",
     "default": "",
-    "hint": "直连 Vision API 的模型名，例如 deepseek-flash、gpt-4o-mini。"
+    "description": "直连云端模型名（可选）",
+    "hint": "例如 deepseek-chat、gpt-4o-mini。"
   },
   "interrogate_image_detail": {
-    "description": "直连 Vision 图片精度",
     "type": "string",
+    "default": "high",
+    "description": "图片反推视觉精度",
     "options": [
       "high",
       "low",
       "auto"
     ],
     "labels": [
-      "高细节 (high)",
+      "高细节 (high，推荐)",
       "低细节省流 (low)",
       "自动 (auto)"
     ],
-    "default": "high",
-    "hint": "传给 OpenAI/DeepSeek image_url.detail 的精度，反推细节提示词推荐 high。"
+    "hint": "仅影响直连视觉 API 反推图片时的细节度。"
   },
   "interrogate_timeout": {
-    "description": "反推请求超时（秒）",
     "type": "float",
     "default": 45.0,
+    "description": "副代理请求超时（秒）",
     "slider": {
       "min": 10,
       "max": 180,
       "step": 5
     },
-    "hint": "单次直连视觉反推的 HTTP 超时上限。"
+    "hint": "单次提示词优化或视觉反推的等待上限。"
   },
-  "_animadex_section": {
-    "description": "=== AnimaDex 角色库 ===",
+  "prompt_optimize_provider_id": {
+    "type": "string",
+    "default": "",
+    "description": "提示词优化单独指定模型（可选）",
+    "_special": "select_provider",
+    "hint": "留空默认复用上方副代理模型；仅在想把「文字优化」与「看图反推」拆成两个不同云端模型时填写。"
+  },
+  "prompt_optimize_api_base": {
+    "type": "string",
+    "default": "",
+    "description": "提示词优化单独直连 API 地址（可选）",
+    "hint": "留空复用上方直连 API 或 Provider。"
+  },
+  "prompt_optimize_api_key": {
+    "type": "string",
+    "default": "",
+    "description": "提示词优化单独直连 API Key（可选）"
+  },
+  "prompt_optimize_api_model": {
+    "type": "string",
+    "default": "",
+    "description": "提示词优化单独直连模型名（可选）"
+  },
+  "prompt_optimize_system_prompt": {
+    "type": "text",
+    "default": "",
+    "description": "自定义提示词优化系统提示词（可选）",
+    "hint": "留空使用内置按模型家族注入的二次元审美模板；非空时完全覆盖内置模板。"
+  },
+  "interrogate_system_prompt": {
+    "type": "text",
+    "default": "",
+    "description": "自定义图片反推系统提示词（可选）",
+    "hint": "留空使用内置视觉索引模板；非空时覆盖。"
+  },
+  "_section_lookup": {
+    "description": "=== 四、角色、画师与外部查询源 ===",
     "type": "text",
     "invisible": true
-  },
-  "animadex_mcp_url": {
-    "description": "AnimaDex MCP 服务地址",
-    "type": "string",
-    "default": "http://127.0.0.1:11451/mcp",
-    "hint": "本地角色库 MCP 服务端点；不使用 AnimaDex 查询可忽略"
-  },
-  "animadex_timeout": {
-    "description": "AnimaDex 查询超时（秒）",
-    "type": "float",
-    "default": 8.0,
-    "slider": {
-      "min": 1,
-      "max": 60,
-      "step": 1
-    },
-    "hint": "单次角色库查询的等待上限，超时自动放弃并回退其他查询源"
-  },
-  "image_cache_auto_clean": {
-    "type": "bool",
-    "default": true,
-    "description": "自动清理图片缓存",
-    "hint": "启动及每小时清理 output 图片。保留待通知任务、会话最近输出、工作台缓存结果和最近 5 分钟文件。"
-  },
-  "image_cache_days": {
-    "type": "int",
-    "default": 7,
-    "description": "图片缓存保留天数",
-    "hint": "0 关闭按时间清理。仅影响返回图片，不清理配方、工作流和历史记录。"
-  },
-  "image_cache_max_mb": {
-    "type": "int",
-    "default": 1024,
-    "description": "图片缓存容量上限（MiB）",
-    "hint": "0 不限制容量；超限时优先清理最久未使用且未被引用的图片。受保护文件可能暂时超限。手动 expired 也遵循此配置。"
-  },
-  "resource_family_rules": {
-    "type": "template_list",
-    "description": "资源模型家族归类规则",
-    "hint": "用于底模与 LoRA 查询和兼容性校验。优先级高于元数据、目录/文件名推断；多个匹配时首条生效。家族名应与生图家族一致。",
-    "templates": {
-      "rule": {
-        "name": "资源归类",
-        "items": {
-          "family": {
-            "type": "string",
-            "default": "anima",
-            "hint": "家族名，例如 anima、krea2、sdxl 或自定义家族"
-          },
-          "kind": {
-            "type": "string",
-            "default": "all",
-            "options": [
-              "all",
-              "model",
-              "lora"
-            ],
-            "hint": "all=底模和LoRA，model=底模，lora=LoRA"
-          },
-          "pattern": {
-            "type": "string",
-            "default": "Anima/*",
-            "hint": "匹配 ComfyUI 返回的完整相对文件名，支持 * 和 ?；忽略大小写与斜杠方向。例如 Anima/* 或 my_model.safetensors"
-          }
-        }
-      }
-    },
-    "default": []
-  },
-  "comfyui_request_timeout": {
-    "type": "float",
-    "default": 15.0,
-    "description": "网络请求超时（秒）",
-    "hint": "与上方任务等待上限分开。历史、资源和图片请求会遵守此超时，等待超时后保留任务 ID，便于继续查询。"
-  },
-  "comfyui_events_enabled": {
-    "type": "bool",
-    "default": true,
-    "description": "使用 ComfyUI 执行事件",
-    "hint": "通过 WebSocket 接收进度、完成和错误事件；连接断开时自动重连，并保留 HTTP 历史轮询回退。"
-  },
-  "auto_lora_trigger_words": {
-    "type": "bool",
-    "default": false,
-    "description": "自动使用已记录的 LoRA 触发词",
-    "hint": "默认关闭，Bot 与 WebUI 一致。启用后仅补全未显式设置的触发词，写入已映射的触发词槽位；显式留空可关闭本次补全。训练词频和数据集标签猜测不会自动写入。"
   },
   "character_names_enabled": {
     "type": "bool",
     "default": true,
-    "description": "启用中文角色名字索引",
-    "hint": "首次角色查询下载约 1 MB 的名字 JSON，保存在插件数据目录。名称来自 Jannchie/danbooru-tag-index 的 Wiki 别名选取及人工校订；缓存有效期内离线查询。关闭后仍可用配置别名和已缓存数据。"
-  },
-  "character_names_file": {
-    "type": "string",
-    "default": "",
-    "description": "本地角色名字库 JSON（可选）",
-    "hint": "填写文件路径后优先使用该文件，跳过名字库下载。支持规范 tag 到语言名字对象的映射，或 [{tag,names,appearance_tags}] 列表；文件修改后下次查询自动重新读取。"
+    "description": "启用中文角色名本地索引",
+    "hint": "首次查角色自动下载约 1 MB 名字库离线缓存，可直接用中文名查规范英文角色标签。"
   },
   "character_aliases": {
     "type": "template_list",
     "default": [],
-    "description": "手动角色别名与外观标签",
-    "hint": "添加已核实的中文名到规范角色 tag 的映射。同名角色可添加多行，查询时会返回候选。配置优先，便于纠正社区数据。",
+    "description": "自定义角色别名与外观（最高优先）",
+    "hint": "常用二次元角色如果查不到或想固定外观，可直接配在这里。",
     "templates": {
       "character": {
         "name": "角色别名",
         "items": {
           "name": {
             "type": "string",
-            "description": "中文名或其他别名",
+            "description": "中文名 / 昵称",
             "default": ""
           },
           "tag": {
             "type": "string",
-            "description": "规范角色 tag，如 hatsune_miku",
-            "default": ""
+            "description": "规范英文角色 tag",
+            "default": "",
+            "hint": "例如 hatsune_miku"
           },
           "appearance_tags": {
             "type": "string",
-            "description": "外观 tag（可选，逗号分隔）",
-            "default": ""
+            "description": "固定外观标签（可选）",
+            "default": "",
+            "hint": "逗号分隔，如 aqua hair, twintails"
           }
         }
       }
     }
   },
+  "character_names_file": {
+    "type": "string",
+    "default": "",
+    "description": "自定义本地角色名 JSON 路径（可选）",
+    "hint": "填了之后跳过在线下载，直接读取本地 JSON。"
+  },
   "character_reference_url": {
     "type": "string",
     "default": "https://animadex.net",
-    "description": "AnimaDex 角色与画师参考 HTTP 地址",
-    "hint": "用于已确认角色的外观参考和画师名字核对。可改成本地 AnimaDex Web 服务地址；留空时跳过这个来源。与 animadex_mcp_url 分开。"
+    "description": "AnimaDex 角色与画师参考地址",
+    "hint": "用于核对角色外观与画师词；留空则跳过。"
+  },
+  "animadex_mcp_url": {
+    "type": "string",
+    "default": "http://127.0.0.1:11451/mcp",
+    "description": "AnimaDex MCP 地址（可选）",
+    "hint": "本地未跑 AnimaDex MCP 服务时可保持默认，超时会自动跳过。"
+  },
+  "animadex_timeout": {
+    "type": "float",
+    "default": 8.0,
+    "description": "AnimaDex 查询超时（秒）",
+    "slider": {
+      "min": 1,
+      "max": 60,
+      "step": 1
+    }
+  },
+  "danbooru_base_url": {
+    "type": "string",
+    "default": "https://danbooru.donmai.us",
+    "description": "Danbooru 接口地址",
+    "hint": "支持逗号分隔多个镜像，按顺序回退。"
+  },
+  "gelbooru_base_url": {
+    "type": "string",
+    "default": "https://gelbooru.com",
+    "description": "Gelbooru 接口地址",
+    "hint": "Danbooru 查不到或不可达时的备用源。"
+  },
+  "civitai_api_key": {
+    "type": "string",
+    "default": "",
+    "description": "Civitai API Key（可选）",
+    "hint": "用于在线查 Civitai 触发词与示例配方；无 Key 也可查公开模型。"
   },
   "character_lookup_timeout": {
     "type": "float",
     "default": 6.0,
-    "description": "角色查询每阶段超时（秒）",
-    "hint": "每个名字库文件的单次请求、在线名称兜底及外观参考查询的超时。名字库主源失败后可单独走一次镜像。"
+    "description": "角色查询单阶段超时（秒）"
   },
   "character_cache_hours": {
     "type": "float",
     "default": 168.0,
-    "description": "名字索引与角色参考缓存有效期（小时）",
-    "hint": "默认 7 天。过期下载失败时保留旧名字索引；外观只对唯一精确匹配查询并缓存，同名候选不自动合并。"
+    "description": "角色索引缓存有效期（小时）",
+    "hint": "默认 168 小时（7 天）。"
+  },
+  "_section_cache": {
+    "description": "=== 五、本地图片缓存 ===",
+    "type": "text",
+    "invisible": true
+  },
+  "image_cache_auto_clean": {
+    "type": "bool",
+    "default": true,
+    "description": "自动清理过期输出图片",
+    "hint": "启动及每小时自动清理 output 目录旧图，始终保留最近生成与待发送图片。"
+  },
+  "image_cache_days": {
+    "type": "int",
+    "default": 7,
+    "description": "输出图片保留天数",
+    "hint": "0 表示不按天数清理；不影响配方、工作流和历史记录。"
+  },
+  "image_cache_max_mb": {
+    "type": "int",
+    "default": 1024,
+    "description": "输出图片容量上限（MiB）",
+    "hint": "0 表示不限容量；超限时自动清理最久未用的旧图。"
   }
 }

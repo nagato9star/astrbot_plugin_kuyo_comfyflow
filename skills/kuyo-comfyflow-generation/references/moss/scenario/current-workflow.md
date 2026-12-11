@@ -39,14 +39,34 @@
 
 ## 2. 核心编码机理与写法原则
 
-### 1) Qwen3.5-9B 单向注意力与“防过载”原则
+### 1) Qwen3.5-9B 单向注意力、“高密度短精”与导演扩展
 
-文本编码器从左到右单向因果编码，**前面的词强力支配后面的词，后文很难逆转前文**；同时社区实测发现 MOSS 对 **Over-Prompting（提示词过载）** 很敏感：
+文本编码器从左到右单向因果编码，**前面的词强力支配后面的词，后文很难逆转前文**；同时 MOSS 对 **无意义的垃圾词堆砌（Over-Prompting）** 敏感，但这**绝不意味着拿“极简一句短话”敷衍交差**：
 
-- **媒介、光线与色温必须放在主体与衣物之前**：想画暗室、霓虹或逆光，必须把环境光色写在开头；如果先写 `white shirt`，末尾才补 `dark room, green neon`，人物和白衬衫仍会被补成正面平光。
+- **什么是真正该避免的 Over-Prompting**：避免堆 200+ 词自相矛盾的微观指令或 `masterpiece, 8k, ultra detailed` 这类空洞质量词；真正能出好图的做法是写出 **45–110 词、每句都有实打实画面信息** 的高密度视觉剧本（或 3–5 个 `<|概念|>` 闭合分块）。
+- **简短需求必做电影感导演策划（打破“AI 证件照感”）**：用户只给一句短需求（如“深夜便利店前的红发女孩”“在咖啡馆看书”）时，在开头媒介之后主动融入真实镜头与空间层次：
+  1. **特殊机位与前景虚化遮挡**：真实镜头很少单人干站正中间。适当加入一侧虚化前景（如 `In the left foreground, the out-of-focus silhouette of a wooden doorframe / glass partition / foliage partially frames the shot`）或斜切俯仰视角（`three-quarter cowboy shot`, `slightly low angle`, `over-the-shoulder`, `shot through a rain-streaked glass pane`）。
+  2. **媒介、光源形态与色温位置必须放在主体之前**：想画暗室、霓虹或逆光，先把**环境光色和灯具位置**写在开头与主体受光面（例如 `two harsh emerald-green fluorescent tubes casting cool light across her cheekbone while the rest of her face falls into deep shadow`）；如果先写 `white shirt` 末尾才补 `dark room`，衬衫仍会被补成正面平光。
+  3. **真实物理质感与生活细节**：写清非塑料感的皮肤/织物/环境微反射（如发丝逆光金边、玻璃杯壁水珠、旧木桌纹理、嘴角微抿或指尖轻抚杯沿的微动作），打破网红磨皮假面感。
 - **多人同框时第一块人物会向后定调**：第 1 个人物的人种、年龄感、画风会向后传递；第 2 个及之后的人物块开头要用明确对比否定词切断传递（例如 `In sharp contrast, the woman on the right has NO glasses, spotless porcelain skin...`）。
-- **克制字数、只写可见细节（官方 Enhancer 核心原则）**：不要堆砌几百词互相矛盾的微观指令或无意义质量词（`masterpiece, 8k`）；过度堆砌会扼杀构图随机性、导致不同 seed 产出高度雷同的僵硬构图或空间伪影。极简需求保持简洁，丰富场景点到即止。
-- **单人竖/方图慎用 `16:9` 宽画幅**：社区反馈在 `16:9` 宽屏上画单人近景肖像容易出现“双主体复制（double-subject）”伪影；单人肖像优先用 `1:1`、`3:4` 或 `2:3`，仅在明确需要大环境广角或多人横向站位时用 `16:9`（并写清 `wide environmental shot, off-center`）。
+- **单人竖/方图慎用 `16:9` 宽画幅**：社区反馈在 `16:9` 宽屏上画单人近景肖像容易出现“双主体复制（double-subject）”伪影；单人肖像优先用 `1:1`、`3:4` 或 `2:3`（可主动传给 `aspect_ratio`），仅在明确需要大环境广角或多人横向站位时用 `16:9`（并写清 `wide environmental shot, off-center`）。
+
+#### 高审美媒介、光影与二次元风格快捷通道（无需跳读多篇即可直用）
+
+| 目标风格 | 放在开头（`<|style_and_camera|>` 或首句）的即用词组 | 关键正文配合（防退回普通平光） |
+|---|---|---|
+| **自然胶片街拍/电影感** | `raw candid 35mm film photograph, shallow depth of field, golden hour backlighting / cool night shadows, razor-sharp focus` | 写清前景遮挡、发丝逆光与胶片颗粒 |
+| **90s 胶片硬直闪（高真实/私房）** | `raw 1990s disposable 35mm film snapshot, harsh direct on-camera flash, hard drop shadow behind subject, subtle dark vignette` | 鲜艳粉/红发室内近景可改 `shot on iPhone 15 Pro with direct camera flash` 防 2.5D 假感 |
+| **王家卫港片霓虹氛围** | `1990s Hong Kong arthouse cinema film still, emerald-green and warm amber tungsten neon lighting, glowing red halation, slow-shutter motion blur trails, 35mm film grain` | 翠绿+暖琥珀对比，写湿润玻璃/雨夜反光 |
+| **暗室逆光切割（伦勃朗/剪影）** | `dramatic low-key chiaroscuro photograph in a dark room, lit only by a single narrow warm beam from the back-left, deep moody shadows across the front of face and body` | **正文必须删掉 `fair skin, bright`**，负向加 `flat front lighting, evenly lit skin` |
+| **空气感日系柔和胶片** | `airy Japanese pastel film photograph, soft diffused window daylight, lifted milky shadows, pale cyan-mint and warm cream color cast` | 柔和光影，避免写粗粝强直闪 |
+| **纯正 2D 二次元插画（通用/赛璐璐）** | `2D anime illustration, clean lineart, crisp cel shading, expressive painterly lighting and rich shadow depth` | 正文**不写**毛孔/直闪/35mm胶片；负向加 `3d, render, cgi, realistic, photorealistic` |
+| **90s 复古 OVA 赛璐璐** | `1990s (style), retro artstyle, anime screencap, cel shading, vintage 1990s OVA anime aesthetic, VHS tape color bleed, hand-painted cel animation` | 蓬松刘海+暖橘肤色+手绘背景，负向去 `3d, realistic` |
+| **透明水彩 / 厚涂油画插画** | 水彩：`watercolor (medium), traditional media, soft pastel watercolor bleed on rough textured paper`<br>厚涂：`impasto, oil painting (medium), heavy visible palette-knife brushstrokes, lineless illustration` | 正文保持二次元笔触语境，突出冷暖色调对比 |
+| **Galgame CG / 番剧截帧** | Gal：`visual novel cg, Japanese galgame screenshot, glossy anime coloring`<br>番剧：`anime screencap, TV anime broadcast screenshot, flat anime coloring` | 可在底部配 `"台词"`（Gal 对话框或黑边黄字字幕）带出原汁原味商业成图感 |
+| **跨次元 2D 人物进 3D 实景** | `Cross-dimensional fusion: flat 2D minimal-lineart anime girl naturally integrated into an 85mm shallow-depth-of-field realistic photograph background, warm golden rim-light and ambient color grading bleeding across her simple sketched lines` | **绝对不要用 `<|...|>` 拆成 2D 块和 3D 块**（会切出上下漫画分镜线），须同块合写 |
+
+> 更多（共 12 种摄影与 11 种二次元画风原文）可按需查 [资料索引](../index.md) 的 `001` 与 `006` 章节。
 
 ### 2) 画师词、角色名与版权词的正确处理
 
@@ -148,10 +168,11 @@
 ## 6. 提交前内部核对（不发给用户）
 
 1. **人数与成年锁定**：人数、`1girl/1boy` 与描述一致；多人已按人分块且第 2 块开头有对比切断词；成人场景已锁定成年比例与足部/支撑关系。
-2. **单向语序与媒介一致**：全局画风与光影放在主体之前；写实与二次元词未混用；未写无效的个人 `@画师名` 或会引发 cos 假发感的冲突版权词。
-3. **局部与动作合理**：半脱衣物已写成静态结果；双手去向明确；未过度堆砌局部器官词；闭眼/遮眼未误留眼神动词。
-4. **文字与 Layout**：图内文案用英文双引号原样保留；若使用 Layout JSON，已显式传 16 倍数 `width`/`height` 且坐标与画布中心一致。
-5. **插件参数干净**：触发词放在 `trigger_words` 或 `prompt`（不重复、不漏）；画幅用 `aspect_ratio`/`megapixels` 或显式 `width`/`height`，未把参数文本或编造的 `SLG`/`Shift` 塞进正文。
+2. **美学导演度到位**：非极简要求时，是否已有明确机位/前景层次、主光源位置与冷暖反差、微动态与材质细节，而不是干巴巴一句话？
+3. **单向语序与媒介一致**：全局画风与光影放在主体之前；写实与二次元词未混用；未写无效的个人 `@画师名` 或会引发 cos 假发感的冲突版权词。
+4. **局部与动作合理**：半脱衣物已写成静态结果；双手去向明确；未过度堆砌局部器官词；闭眼/遮眼未误留眼神动词。
+5. **文字与 Layout**：图内文案用英文双引号原样保留；若使用 Layout JSON，已显式传 16 倍数 `width`/`height` 且坐标与画布中心一致。
+6. **插件参数干净**：触发词放在 `trigger_words` 或 `prompt`（不重复、不漏）；画幅主动用 `aspect_ratio`/`megapixels` 或显式 `width`/`height` 贴合构图，未把参数文本或编造的 `SLG`/`Shift` 塞进正文。
 
 ---
 

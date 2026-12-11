@@ -1,4 +1,4 @@
-"""图片提示词反推工具：优先读取内嵌生成元数据，未命中时调用云端 VLM 反推。"""
+"""提示词子代理工具：融合「提示词优化扩写（二次元 RAG 词库 + 家族知识）」与「图片反推（元数据直读 + 云端 VLM）」。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from pydantic.dataclasses import dataclass
 
 from ..clients.vision import VisionInterrogateClient
 from ..resources.interrogate import format_reverse_prompt_result, reverse_prompt
+from ..resources.prompt_db import PromptKnowledgeBase
+from ..resources.prompt_optimizer import format_optimize_prompt_result, optimize_prompt
 from ..workflows.registry import ModelFamilyRegistry
 from .common import _as_bool, _resolve_source_images
 
@@ -22,48 +24,82 @@ MAX_SOURCE_BYTES = 25 * 1024 * 1024
 
 @dataclass(config=ConfigDict(arbitrary_types_allowed=True))
 class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
-    """从消息附图、本地输出图或引用图片中提取原图元数据或通过云端 VLM 反推提示词。"""
+    """融合提示词优化子代理（文生图扩写润色）与图片提示词反推（元数据直读 + 云端 VLM）。"""
 
     name: str = "comfyui_reverse_prompt"
     description: str = (
-        "对当前消息、引用消息、上次生图或指定路径的图片反推生图提示词。"
-        "优先毫秒级读取 PNG/ComfyUI/A1111/NovelAI 内嵌生成参数；未命中时调用云端视觉模型（不占本地显卡）。"
-        "支持按目标 model_family 或 style 输出自然语言描述或 Danbooru 标签串。"
+        "提示词副代理：兼顾「提示词优化」(mode=optimize 或填 idea) 与「图片反推/成图复盘」(mode=reverse)。"
+        "优化模式调用云端副代理+本地二次元词库，返回结构化提示词供你审阅后再传给 comfyui_draw；"
+        "反推模式优先直读 PNG 元数据，未命中或 read_metadata=false 时走云端 VLM。"
     )
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
             "properties": {
-                "style": {
+                "mode": {
                     "type": "string",
-                    "enum": ["auto", "danbooru", "natural"],
-                    "description": "输出风格：danbooru=英文标签串，natural=自然语言描述，auto=同时输出两段或跟随 model_family",
+                    "enum": ["auto", "optimize", "reverse"],
+                    "description": "optimize=优化文字想法；reverse=反推图片；auto=填 idea 走优化，否则反推",
+                },
+                "idea": {
+                    "type": "string",
+                    "description": "优化模式必填：原始画面想法或草稿（可附角色外观）",
                 },
                 "model_family": {
                     "type": "string",
-                    "description": "可选目标生图家族；style=auto 时会自动匹配该家族偏好的 prompt_style",
+                    "description": "目标生图家族，自动匹配家族语法与审美规则",
+                },
+                "style": {
+                    "type": "string",
+                    "enum": ["auto", "danbooru", "natural"],
+                    "description": "输出风格，默认 auto 跟随家族",
+                },
+                "language": {
+                    "type": "string",
+                    "enum": ["auto", "en", "zh"],
+                    "description": "自然语言语种（qwen 默认中文）",
+                },
+                "trigger_words": {
+                    "type": "string",
+                    "description": "优化模式：已选 LoRA 触发词",
+                },
+                "artist_hint": {
+                    "type": "string",
+                    "description": "优化模式：仅用户明确要换画师时填；省略保留默认底味",
+                },
+                "aspect_hint": {
+                    "type": "string",
+                    "description": "优化模式：画幅/景别倾向（如 竖图全身、16:9）",
+                },
+                "use_rag": {
+                    "type": "boolean",
+                    "description": "优化模式：是否启用二次元词库 RAG，默认 true",
                 },
                 "focus": {
                     "type": "string",
-                    "description": "可选聚焦要求，例如「只描述服装和动作」「重点提取构图、视角和光影」",
+                    "description": "聚焦要求（优化写额外约束；反推可写「检查构图、光影与瑕疵」）",
                 },
                 "read_metadata": {
                     "type": "boolean",
-                    "description": "是否优先读取图片内嵌提示词元数据，默认 true；想强制走视觉分析时传 false",
+                    "description": "反推模式：是否优先读内嵌元数据（默认 true）；视觉复盘传 false",
                 },
                 "image_path": {
                     "type": "string",
-                    "description": "可选本地图片路径（支持本插件输出目录或 AstrBot data/temp 文件）；附图时省略",
+                    "description": "反推模式：本地图片路径（附图时省略）",
                 },
                 "image_index": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "当前消息有多张附图时指定第几张（从 1 开始）",
+                    "description": "反推模式：多张附图时选第几张（从 1 开始）",
                 },
             },
         }
     )
     vision: VisionInterrogateClient | None = None
+    optimizer_client: VisionInterrogateClient | None = None
+    prompt_kb: PromptKnowledgeBase | None = None
+    use_rag: bool = True
+    optimizer_system_prompt: str = ""
     output_dir: Path | None = None
     shared: dict = Field(default_factory=dict)
     families: ModelFamilyRegistry | None = None
@@ -76,7 +112,55 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
         else:
             family_prop.pop("enum", None)
 
+    async def _call_optimize(self, kwargs: dict[str, Any]) -> str:
+        idea = str(kwargs.get("idea") or kwargs.get("prompt") or "").strip()
+        if not idea:
+            return "优化失败：mode=optimize 时必须填写 idea（要优化的画面想法或草稿）。"
+        style = str(kwargs.get("style") or "auto").strip().lower()
+        if style not in {"auto", "danbooru", "natural"}:
+            return "优化失败：style 仅支持 auto、danbooru 或 natural。"
+        language = str(kwargs.get("language") or "auto").strip().lower()
+        if language not in {"auto", "en", "zh"}:
+            language = "auto"
+        model_family = str(kwargs.get("model_family") or "").strip()
+        trigger_words = str(kwargs.get("trigger_words") or "").strip()
+        artist_hint = str(kwargs.get("artist_hint") or "").strip()
+        aspect_hint = str(kwargs.get("aspect_hint") or "").strip()
+        focus = str(kwargs.get("focus") or "").strip()
+        use_rag = _as_bool(kwargs.get("use_rag", self.use_rag), default=self.use_rag)
+
+        client = self.optimizer_client if (self.optimizer_client and self.optimizer_client.is_configured()) else self.vision
+        try:
+            result = await optimize_prompt(
+                idea=idea,
+                model_family=model_family,
+                style=style,
+                language=language,
+                trigger_words=trigger_words,
+                artist_hint=artist_hint,
+                aspect_hint=aspect_hint,
+                focus=focus,
+                use_rag=use_rag,
+                families=self.families,
+                client=client,
+                kb=self.prompt_kb,
+                system_prompt_override=self.optimizer_system_prompt,
+            )
+        except ValueError as exc:
+            return f"优化失败：{exc}"
+        except Exception as exc:
+            return f"优化失败：{exc}"
+        return format_optimize_prompt_result(result)
+
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs: Any) -> str:
+        mode = str(kwargs.get("mode") or "auto").strip().lower()
+        if mode not in {"auto", "optimize", "reverse"}:
+            return "调用失败：mode 仅支持 auto、optimize 或 reverse。"
+
+        has_idea = bool(str(kwargs.get("idea") or kwargs.get("prompt") or "").strip())
+        if mode == "optimize" or (mode == "auto" and has_idea):
+            return await self._call_optimize(kwargs)
+
         paths, source_error = await _resolve_source_images(
             context,
             kwargs,

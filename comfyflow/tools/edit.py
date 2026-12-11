@@ -56,7 +56,7 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "对来源图片的修改要求，必填",
+                    "description": "对来源图片的修改要求，必填。写清要改什么、新增元素如何与原图光源/色调/材质自然融合，以及哪些主体身份、构图或背景必须保持不变",
                 },
                 "resolution": {
                     "type": "integer",

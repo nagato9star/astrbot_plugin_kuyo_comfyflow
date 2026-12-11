@@ -895,10 +895,9 @@ def test_split_family_config_dropdowns() -> None:
         config.schema = schema
         refresh_config_options(config, builder, store)
         gen_items = schema["model_families"]["templates"]["family"]["items"]
-        edit_items = schema["edit_families"]["templates"]["edit_family"]["items"]
+        edit_items = schema["edit_workflows"]["templates"]["edit_workflow"]["items"]
         assert gen_items["workflow"]["options"] == ["qwen-edit", "qwen-generate"]
         assert edit_items["workflow"]["options"] == ["", "qwen-edit", "qwen-generate"]
-        assert edit_items["model_family"]["options"] == ["qwen"]
         assert schema["workflow_node_mappings"]["templates"]["mapping"]["items"]["workflow"]["options"] == ["qwen-edit", "qwen-generate"]
         assert schema["default_recipe"]["options"] == ["日常"]
         assert config["model_families"][0]["workflow"] == "qwen-generate"
