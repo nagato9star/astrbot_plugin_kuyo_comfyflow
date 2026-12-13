@@ -532,8 +532,61 @@ async function refreshStatus() {
     const total = (dev[0].vram_total / 1073741824).toFixed(1);
     $("#gpu-text").textContent = `显存 ${free}/${total}G`;
   }
+  renderKbStatus(res.prompt_db);
   renderDefaults();
   renderWorkflowRouting();
+}
+
+function renderKbStatus(kb) {
+  const el = $("#kb-text");
+  const btn = $("#btn-sync-kb");
+  if (!el || !btn || !kb) return;
+  const fmt = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n || 0));
+  if (kb.syncing) {
+    el.textContent = "词库同步中…";
+    btn.disabled = true;
+    return;
+  }
+  btn.disabled = false;
+  if (kb.ready) {
+    el.textContent = `词库 ${fmt(kb.artists)}画师/${fmt(kb.tags)}词条/${fmt(kb.lexicon)}词典`;
+    btn.title = `本地词库已就绪（点击强制重建）：${kb.db_path || ""}`;
+  } else if (kb.last_error) {
+    el.textContent = "词库同步失败";
+    btn.title = kb.last_error;
+  } else {
+    el.textContent = "词库未建";
+    btn.title = "点击下载并自建本地二次元词库";
+  }
+}
+
+async function syncPromptDb() {
+  const btn = $("#btn-sync-kb");
+  let force = false;
+  try {
+    const st = await apiGet("prompt/db/stats");
+    if (st && st.ready) {
+      force = await confirmAction("本地二次元词库已存在，是否重新下载并强制重建？", "重新同步");
+      if (!force) return;
+    }
+  } catch (_) {
+    /* ignore */
+  }
+  if (btn) btn.disabled = true;
+  if ($("#kb-text")) $("#kb-text").textContent = "词库同步中…";
+  try {
+    const res = await apiPost("prompt/db/sync", { force });
+    if (!res || !res.ok) {
+      toast(res?.error || "词库同步失败", true);
+    } else {
+      const s = res.stats || {};
+      toast(`词库同步完成：画师 ${s.artists || 0} / 标签 ${s.tags || 0} / 词典 ${s.lexicon || 0}`);
+    }
+    const latest = await apiGet("prompt/db/stats");
+    renderKbStatus(latest);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function loadLists() {
@@ -1229,6 +1282,7 @@ function bindUi() {
 
   bindGraphUi();
   $("#btn-refresh").addEventListener("click", () => refreshStatus().catch((e) => toast(String(e), true)));
+  $("#btn-sync-kb").addEventListener("click", () => syncPromptDb().catch((e) => toast(String(e), true)));
   $("#btn-refresh-workflows").addEventListener("click", () => refreshWorkflows().catch((e) => toast(String(e), true)));
   $("#tab-workflow").addEventListener("click", () => selectMode("workflow"));
   $("#tab-recipe").addEventListener("click", () => selectMode("recipe"));

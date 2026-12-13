@@ -35,12 +35,15 @@ from .recipe_lookup import lookup_recipes
 from ..storage.recipes import RecipeStore
 
 
-def _usage_tips_text(value: Any) -> str:
+def _usage_tips_text(value: Any, *, detailed: bool = False) -> str:
     if isinstance(value, str):
         try:
             value = json.loads(value)
         except (TypeError, ValueError):
-            return value.strip()[:180]
+            text = value.strip()
+            if detailed or len(text) <= 180:
+                return text
+            return text[:180].rstrip() + "…"
     if not isinstance(value, dict):
         return ""
     labels = (
@@ -55,14 +58,15 @@ def _usage_tips_text(value: Any) -> str:
 
 
 def _lora_info_summary(info: dict, detailed: bool = False) -> list[str]:
-    """Render the compact normalized LoRA record for an LLM response."""
+    """Render the normalized LoRA record for an LLM response."""
     lines: list[str] = []
     categories = info.get("categories") or []
     tags = info.get("tags") or []
     if categories:
-        lines.append("类别: " + ", ".join(str(x) for x in categories[:8]))
+        shown_cats = categories if detailed else categories[:8]
+        lines.append("类别: " + ", ".join(str(x) for x in shown_cats))
     if tags and detailed:
-        lines.append("标签: " + ", ".join(str(x) for x in tags[:16]))
+        lines.append("标签: " + ", ".join(str(x) for x in tags[:48]))
     if info.get("model_name") and detailed:
         lines.append("Civitai名称: " + str(info["model_name"]))
     if info.get("base_model"):
@@ -73,7 +77,7 @@ def _lora_info_summary(info: dict, detailed: bool = False) -> list[str]:
             description = " ".join(description.split())
             description = description[:120] + ("…" if len(description) > 120 else "")
         lines.append("用途说明: " + description)
-    tips = _usage_tips_text(info.get("usage_tips"))
+    tips = _usage_tips_text(info.get("usage_tips"), detailed=detailed)
     if tips:
         lines.append("使用建议: " + tips)
     words = info.get("trigger_words") or []
@@ -81,11 +85,12 @@ def _lora_info_summary(info: dict, detailed: bool = False) -> list[str]:
     if trusted is None:
         trusted = [] if info.get("source") in {"tag_frequency", "dataset"} else words
     if trusted:
-        lines.append("触发词: " + ", ".join(str(word) for word in trusted[:12]))
+        shown_trusted = trusted if detailed else trusted[:12]
+        lines.append("触发词: " + ", ".join(str(word) for word in shown_trusted))
     if detailed and info.get("source") in {"tag_frequency", "dataset"}:
         hints = [word for word in words if word not in trusted]
         if hints:
-            lines.append("训练标签参考: " + ", ".join(str(word) for word in hints[:12]))
+            lines.append("训练标签参考: " + ", ".join(str(word) for word in hints[:32]))
     if detailed and info.get("notes"):
         lines.append("备注: " + str(info["notes"]))
     return lines
@@ -162,7 +167,11 @@ def _resource_page(client, resources, kind, query="", family="", limit=5, offset
             label = f"model={json.dumps(value, ensure_ascii=False)}"
         lines.append(f"{label} [家族={found or 'unknown'}；{source}{warning}{near_note}]")
         if kind == "lora":
-            lines.extend("  " + line[:240] for line in _lora_info_summary(meta.get(name) or {}, detailed=detailed))
+            summary_lines = _lora_info_summary(meta.get(name) or {}, detailed=detailed)
+            lines.extend(
+                "  " + (line if detailed else line[:240])
+                for line in summary_lines
+            )
     if offset + limit < len(matches):
         lines.append(f"next_offset={offset + limit}；可进一步用 query 缩小范围。")
     if not shown:
@@ -231,7 +240,10 @@ def _all_resource_search(client, resources, query, family="", limit=5, offset=0,
         lines.append(f"{title}: {label}{family_note}{near_note}")
         if title == "LoRA":
             info = (resources.get("lora_meta") or {}).get(name) or {}
-            lines.extend("  " + line[:240] for line in _lora_info_summary(info, detailed=detailed))
+            lines.extend(
+                "  " + (line if detailed else line[:240])
+                for line in _lora_info_summary(info, detailed=detailed)
+            )
     if offset + limit < len(rows):
         lines.append(f"next_offset={offset + limit}")
     if not shown:
@@ -686,8 +698,8 @@ class ComfyuiCivitaiSearchTool(FunctionTool[AstrAgentContext]):
         parts = [f"【civitai 版本】{model.get('name') or '?'}（{model.get('type') or '?'}）/ {v.get('name') or '?'}"]
         parts.append(f"model_id={v.get('modelId')} | model_version_id={v.get('id')} | baseModel: {v.get('baseModel') or '?'}")
         tw = [t for t in (v.get("trainedWords") or []) if t]
-        parts.append(f"触发词: {', '.join(tw[:16])}" if tw else "触发词: 未记录")
-        description = _truncate(v.get("description"), 400)
+        parts.append(f"触发词: {', '.join(tw[:64])}" if tw else "触发词: 未记录")
+        description = _truncate(v.get("description"), 4000)
         if description:
             parts.append(f"说明: {description}")
         files = v.get("files") or []

@@ -8,18 +8,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 import re
 import sqlite3
-import urllib.request
+import threading
 from pathlib import Path
 from typing import Any
 
+import httpx
+from astrbot.api import logger
+
 UA = "Mozilla/5.0 (compatible; KuyoComfyFlow/2.13)"
 
-ARTIST_URL = "https://raw.githubusercontent.com/ThetaCursed/Anima-Style-Explorer/main/Anima2B_Artist_Index_59k.txt"
-DANBOORU_URL = "https://raw.githubusercontent.com/DominikDoom/a1111-sd-webui-tagcomplete/main/tags/danbooru.csv"
+ARTIST_URLS = (
+    "https://raw.githubusercontent.com/ThetaCursed/Anima-Style-Explorer/main/Anima2B_Artist_Index_59k.txt",
+    "https://cdn.jsdelivr.net/gh/ThetaCursed/Anima-Style-Explorer@main/Anima2B_Artist_Index_59k.txt",
+)
+DANBOORU_URLS = (
+    "https://raw.githubusercontent.com/DominikDoom/a1111-sd-webui-tagcomplete/main/tags/danbooru.csv",
+    "https://cdn.jsdelivr.net/gh/DominikDoom/a1111-sd-webui-tagcomplete@main/tags/danbooru.csv",
+)
+ARTIST_URL = ARTIST_URLS[0]
+DANBOORU_URL = DANBOORU_URLS[0]
 CODEX_BASE = "https://novelai.quicktagcloud.com/data/"
 CODEX_SOURCES = (
     ("raven", "raven_composition"),
@@ -44,15 +56,35 @@ def clean_nai_syntax(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _download_file(url: str, dest: Path, force: bool = False, timeout: int = 25) -> Path:
+def _download_file(urls: str | tuple[str, ...], dest: Path, force: bool = False, timeout: int = 30) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and dest.stat().st_size > 100:
         return dest
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    dest.write_bytes(raw)
-    return dest
+    candidates = (urls,) if isinstance(urls, str) else tuple(urls)
+    last_exc: Exception | None = None
+    with httpx.Client(
+        timeout=httpx.Timeout(timeout),
+        headers={"User-Agent": UA},
+        follow_redirects=True,
+        trust_env=True,
+    ) as client:
+        for url in candidates:
+            try:
+                resp = client.get(url)
+                resp.raise_for_status()
+                raw = resp.content
+                if not raw:
+                    raise ValueError(f"empty response from {url}")
+                tmp = dest.with_suffix(dest.suffix + ".tmp")
+                tmp.write_bytes(raw)
+                tmp.replace(dest)
+                return dest
+            except Exception as exc:
+                last_exc = exc
+                continue
+    if dest.exists() and dest.stat().st_size > 100:
+        return dest
+    raise RuntimeError(f"下载失败 {candidates[0]}: {last_exc}")
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -190,6 +222,10 @@ class PromptKnowledgeBase:
         self.raw_dir = self.data_dir / "prompt_studio_data"
         custom = str(custom_db_path or "").strip()
         self.db_path = Path(custom).expanduser() if custom else (self.data_dir / "prompt_studio.db")
+        self._sync_lock = threading.Lock()
+        self._bg_task: asyncio.Task[dict[str, Any]] | None = None
+        self.syncing: bool = False
+        self.last_error: str = ""
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +236,11 @@ class PromptKnowledgeBase:
     def exists(self) -> bool:
         return self.db_path.is_file() and self.db_path.stat().st_size > 0
 
+    def is_syncing(self) -> bool:
+        if self.syncing:
+            return True
+        return self._bg_task is not None and not self._bg_task.done()
+
     def stats(self) -> dict[str, Any]:
         if not self.exists():
             return {
@@ -208,6 +249,8 @@ class PromptKnowledgeBase:
                 "artists": 0,
                 "tags": 0,
                 "lexicon": 0,
+                "syncing": self.is_syncing(),
+                "last_error": self.last_error,
             }
         conn = self._connect()
         try:
@@ -221,35 +264,96 @@ class PromptKnowledgeBase:
                 "artists": artists,
                 "tags": tags,
                 "lexicon": lexicon,
+                "syncing": self.is_syncing(),
+                "last_error": self.last_error,
             }
         finally:
             conn.close()
 
     def sync_all(self, force: bool = False) -> dict[str, Any]:
-        self.raw_dir.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+        with self._sync_lock:
+            self.syncing = True
+            self.last_error = ""
+            errors: list[str] = []
+            n_artists = 0
+            n_tags = 0
+            n_lex = 0
+            self.raw_dir.mkdir(parents=True, exist_ok=True)
+            conn = self._connect()
+            try:
+                init_schema(conn)
+                try:
+                    artist_file = _download_file(
+                        ARTIST_URLS, self.raw_dir / "Anima2B_Artist_Index_59k.txt", force=force
+                    )
+                    n_artists = import_artists(conn, artist_file)
+                except Exception as exc:
+                    errors.append(f"artists: {exc}")
+
+                try:
+                    danbooru_file = _download_file(
+                        DANBOORU_URLS, self.raw_dir / "danbooru.csv", force=force
+                    )
+                    n_tags = import_danbooru(conn, danbooru_file)
+                except Exception as exc:
+                    errors.append(f"danbooru: {exc}")
+
+                try:
+                    n_lex = import_lexicon(conn, self.raw_dir, force=force)
+                except Exception as exc:
+                    errors.append(f"lexicon: {exc}")
+
+                ready = bool(n_artists or n_tags or n_lex)
+                if errors:
+                    self.last_error = "; ".join(errors)
+                if not ready and errors:
+                    raise RuntimeError(self.last_error)
+                return {
+                    "ready": ready,
+                    "db_path": str(self.db_path),
+                    "artists": n_artists,
+                    "tags": n_tags,
+                    "lexicon": n_lex,
+                    "errors": errors,
+                }
+            finally:
+                conn.close()
+                self.syncing = False
+
+    async def ensure_ready(self, *, force: bool = False) -> dict[str, Any]:
+        """按需异步构建本地词库；并发调用共享同一次同步任务。"""
+        if not force:
+            st = await asyncio.to_thread(self.stats)
+            if st.get("ready"):
+                return st
         try:
-            init_schema(conn)
-            artist_file = _download_file(
-                ARTIST_URL, self.raw_dir / "Anima2B_Artist_Index_59k.txt", force=force
+            res = await asyncio.to_thread(self.sync_all, force)
+            logger.info(
+                "[ComfyUIDirect] 本地提示词词库同步完成: "
+                f"artists={res.get('artists', 0)}, tags={res.get('tags', 0)}, lexicon={res.get('lexicon', 0)}"
             )
-            n_artists = import_artists(conn, artist_file)
+            return res
+        except Exception as exc:
+            self.last_error = str(exc)
+            logger.warning(f"[ComfyUIDirect] 本地提示词词库同步失败（将仅用家族指南）: {exc}")
+            return await asyncio.to_thread(self.stats)
 
-            danbooru_file = _download_file(
-                DANBOORU_URL, self.raw_dir / "danbooru.csv", force=force
-            )
-            n_tags = import_danbooru(conn, danbooru_file)
-
-            n_lex = import_lexicon(conn, self.raw_dir, force=force)
-            return {
-                "ready": bool(n_artists or n_tags or n_lex),
-                "db_path": str(self.db_path),
-                "artists": n_artists,
-                "tags": n_tags,
-                "lexicon": n_lex,
-            }
-        finally:
-            conn.close()
+    def start_background_sync(self, *, force: bool = False) -> asyncio.Task[dict[str, Any]] | None:
+        """在后台异步构建 prompt_studio.db（不阻塞启动或对话）。"""
+        if not force and self.exists():
+            try:
+                if self.stats().get("ready"):
+                    return None
+            except Exception:
+                pass
+        if self._bg_task is not None and not self._bg_task.done():
+            return self._bg_task
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        self._bg_task = loop.create_task(self.ensure_ready(force=force))
+        return self._bg_task
 
     def search(self, query: str, scope: str = "all", limit: int = 20) -> dict[str, list[dict[str, Any]]]:
         q = str(query or "").strip()

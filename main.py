@@ -329,10 +329,15 @@ class ComfyUIDirectPlugin(Star):
             optimizer_client=self._optimizer_client,
             prompt_kb=self._prompt_kb,
             use_rag=self._optimize_use_rag,
+            auto_sync_db=self._optimize_use_rag,
             optimizer_system_prompt=self._optimizer_system_prompt,
             output_dir=self._output_dir,
             shared=shared,
             families=self._families,
+            builder=self._builder,
+            profiles=self._profiles,
+            comfy_client=self._client,
+            character_lookup=self._character_lookup,
         )
         self._reverse_prompt_tool.refresh_schema()
         self._draw_tool.on_schema_change = self._recipe_draw_tool.refresh_schema
@@ -400,6 +405,7 @@ class ComfyUIDirectPlugin(Star):
                 prompt_kb=self._prompt_kb,
                 optimize_use_rag=self._optimize_use_rag,
                 optimizer_system_prompt=self._optimizer_system_prompt,
+                character_lookup=self._character_lookup,
             )
         except Exception as e:
             logger.error(f"[ComfyUIDirect] WebUI 接口注册失败: {e}")
@@ -407,6 +413,8 @@ class ComfyUIDirectPlugin(Star):
         try:
             self._client.start_events()
             self._client.start_warmup()
+            if self._optimize_use_rag and not self._prompt_kb.exists():
+                self._prompt_kb.start_background_sync()
         except Exception as e:
             logger.warning(f"[ComfyUIDirect] 启动预热失败: {e}")
 

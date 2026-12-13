@@ -293,19 +293,56 @@ class CharacterTagLookup:
             "copyright": str(row.get("copyright") or ""),
         }
 
+    async def _wiki_reference(self, tag: str) -> tuple[list[str], str]:
+        wiki_details = getattr(self.danbooru, "character_wiki_details", None)
+        wiki_tags = getattr(self.danbooru, "character_wiki_appearance", None)
+        if wiki_details is None and wiki_tags is None:
+            return [], ""
+        try:
+            async with asyncio.timeout(self.timeout):
+                if wiki_details is not None:
+                    data = await wiki_details(tag)
+                    if isinstance(data, dict):
+                        return _tags(data.get("tags")), str(data.get("summary") or "").strip()
+                    return [], ""
+                return _tags(await wiki_tags(tag)), ""
+        except (httpx.HTTPError, ValueError, TypeError, TimeoutError):
+            return [], ""
+
     async def _reference(self, tag: str) -> dict | None:
         try:
-            detail = await self._animadex_reference(tag) or {}
-            wiki = getattr(self.danbooru, "character_wiki_appearance", None)
-            if wiki is not None and not detail.get("appearance_tags"):
-                try:
-                    async with asyncio.timeout(self.timeout):
-                        tags = await wiki(tag)
-                except (httpx.HTTPError, ValueError, TypeError, TimeoutError):
-                    tags = []
-                if tags:
-                    detail.update(appearance_tags=tags, appearance_source="Danbooru 角色 Wiki")
-            if not detail:
+            has_wiki = (
+                getattr(self.danbooru, "character_wiki_details", None) is not None
+                or getattr(self.danbooru, "character_wiki_appearance", None) is not None
+            )
+            if has_wiki:
+                animadex_detail, (wiki_tags, wiki_summary) = await asyncio.gather(
+                    self._animadex_reference(tag),
+                    self._wiki_reference(tag),
+                )
+            else:
+                animadex_detail = await self._animadex_reference(tag)
+                wiki_tags, wiki_summary = [], ""
+
+            detail = dict(animadex_detail or {})
+            animadex_tags = list(detail.get("appearance_tags") or [])
+            if wiki_tags:
+                merged: list[str] = []
+                seen_norm: set[str] = set()
+                for t in [*wiki_tags, *animadex_tags]:
+                    nk = normalize_name(t)
+                    if nk and nk not in seen_norm:
+                        seen_norm.add(nk)
+                        merged.append(t)
+                detail["appearance_tags"] = merged[:32]
+                detail["appearance_source"] = (
+                    "AnimaDex + Danbooru 角色 Wiki" if animadex_tags else "Danbooru 角色 Wiki"
+                )
+            if wiki_summary:
+                detail["appearance_summary"] = wiki_summary
+            if has_wiki:
+                detail["wiki_enriched"] = True
+            if not detail or (not detail.get("appearance_tags") and not detail.get("appearance_summary") and not detail.get("copyright") and not detail.get("trigger")):
                 return None
             detail.update(saved_at=time.time(), reference_url=self.reference_url)
             self.details[tag] = detail
@@ -319,12 +356,16 @@ class CharacterTagLookup:
 
     async def _get_reference(self, tag: str) -> dict | None:
         cached = self.details.get(tag)
+        has_wiki = (
+            getattr(self.danbooru, "character_wiki_details", None) is not None
+            or getattr(self.danbooru, "character_wiki_appearance", None) is not None
+        )
         if (
             isinstance(cached, dict)
             and cached.get("reference_url") == self.reference_url
             and time.time() - cached.get("saved_at", 0) < self.ttl
-            and (cached.get("appearance_tags") or cached.get("appearance_source")
-                 or not getattr(self.danbooru, "character_wiki_appearance", None))
+            and (cached.get("appearance_tags") or cached.get("appearance_source") or not has_wiki)
+            and (not has_wiki or cached.get("wiki_enriched"))
         ):
             return copy.deepcopy(cached)
         if not self.reference_url or time.monotonic() - self._misses.get(tag, -60) < 60:
@@ -514,12 +555,18 @@ def format_character_result(result: dict) -> str:
         shared = [tag for tag in entry["appearance_tags"] if tag not in choices]
         lines.append(
             f"外观参考 tag（{entry.get('appearance_source', '本地角色库')}）: "
-            + ", ".join(shared[:20])
+            + ", ".join(shared[:32])
         )
         for part, group in alternatives.items():
             label = "眼色" if part == "eyes" else "发色"
             lines.append(
                 f"{label}候选: " + " / ".join(group) + "（按角色版本选用，勿同时拼入）"
+            )
+        if entry.get("appearance_summary"):
+            lines.append(f"外观说明（Wiki）: {entry['appearance_summary']}")
+        if "disembodied_linked_eye" in normalized:
+            lines.append(
+                "特征结构提示: 含 disembodied_linked_eye（脱离身体的绳索连接眼/游离第三只眼，通常悬垂于身前，而非长在额头上；睁闭与连接形态按外观说明编写）。"
             )
         lines.append("样例标签可能含默认服饰；按本次绘图需求取用。")
     else:

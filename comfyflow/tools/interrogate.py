@@ -63,6 +63,11 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
                     "type": "string",
                     "description": "优化模式：已选 LoRA 触发词",
                 },
+                "loras": {
+                    "type": "array",
+                    "description": "优化模式（可选）：拟挂载的 LoRA 列表或文件名，用于注入触发词与用法备注",
+                    "items": {"type": "string"},
+                },
                 "artist_hint": {
                     "type": "string",
                     "description": "优化模式：仅用户明确要换画师时填；省略保留默认底味",
@@ -99,10 +104,15 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
     optimizer_client: VisionInterrogateClient | None = None
     prompt_kb: PromptKnowledgeBase | None = None
     use_rag: bool = True
+    auto_sync_db: bool = False
     optimizer_system_prompt: str = ""
     output_dir: Path | None = None
     shared: dict = Field(default_factory=dict)
     families: ModelFamilyRegistry | None = None
+    builder: Any = None
+    profiles: Any = None
+    comfy_client: Any = None
+    character_lookup: Any = None
 
     def refresh_schema(self) -> None:
         family_prop = self.parameters["properties"]["model_family"]
@@ -140,8 +150,14 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
                 artist_hint=artist_hint,
                 aspect_hint=aspect_hint,
                 focus=focus,
+                loras=kwargs.get("loras"),
                 use_rag=use_rag,
+                auto_sync_kb=self.auto_sync_db,
                 families=self.families,
+                builder=self.builder,
+                profiles=self.profiles,
+                comfy_client=self.comfy_client,
+                character_lookup=self.character_lookup,
                 client=client,
                 kb=self.prompt_kb,
                 system_prompt_override=self.optimizer_system_prompt,

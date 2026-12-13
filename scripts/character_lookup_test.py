@@ -391,6 +391,67 @@ async def check_learned_names_and_colors():
         await miku_service.close()
 
 
+async def check_wiki_disembodied_and_posts(root):
+    # Danbooru /posts.json uses bare tag names, not Gelbooru-style character:/artist: prefixes.
+    seen_post_tags = []
+
+    def booru_handler(request):
+        if request.url.path == "/tags.json":
+            return httpx.Response(200, json=[{"name": "komeiji_koishi", "category": 4, "id": 427142}])
+        if request.url.path == "/artists.json":
+            return httpx.Response(200, json=[{"name": "wlop", "id": 1, "other_names": []}])
+        if request.url.path == "/posts.json":
+            seen_post_tags.append(request.url.params.get("tags"))
+            return httpx.Response(200, json=[{"tag_string": "komeiji_koishi disembodied_linked_eye heart_of_string"}])
+        assert request.url.path == "/wiki_pages.json"
+        return httpx.Response(200, json=[{
+            "title": "komeiji_koishi",
+            "body": (
+                "Koishi has sealed off her [[mind reading]] ability (represented by the fact her "
+                "[[disembodied linked eye|third eye]] is closed). "
+                "She has [[medium hair|medium-length]] [[green hair]], [[green eyes]], and a "
+                "[[disembodied linked eye|third eye]] tied in a [[heart of string]]. "
+                "Her outfit is a [[black hat]] with a [[yellow bow|yellow]] [[hat bow]], "
+                "a [[yellow shirt]] and [[green skirt]]."
+            ),
+        }])
+
+    booru = DanbooruClient()
+    attach_client(booru, booru_handler)
+    try:
+        char_posts = await booru.search_character("komeiji_koishi", 5)
+        art_posts = await booru.search_artist("wlop", 5)
+        assert seen_post_tags == ["komeiji_koishi", "wlop"], seen_post_tags
+        assert char_posts and len(char_posts["posts"]) == 1
+        assert art_posts and len(art_posts["posts"]) == 1
+
+        # AnimaDex tags + Danbooru Wiki merge keeps disembodied_linked_eye, wiki summary and structure hint.
+        root.mkdir(parents=True, exist_ok=True)
+        koishi_file = root / "koishi.json"
+        koishi_file.write_text(json.dumps({"komeiji_koishi": {"zh_hans": "古明地恋"}}), encoding="utf-8")
+        service = CharacterTagLookup(root / "koishi_cache", enabled=False, names_file=str(koishi_file), danbooru=booru)
+        attach_client(service, lambda req: httpx.Response(200, json={
+            "results": [{
+                "slug": "komeiji_koishi",
+                "tags": ["1girl", "green eyes", "third eye", "green hair", "heart of string"],
+                "copyright": "touhou",
+                "trigger": "komeiji koishi, touhou",
+            }]
+        }))
+        res = await service.lookup("古明地恋")
+        match = res["matches"][0]
+        assert "disembodied linked eye" in match["appearance_tags"]
+        assert "black hat" in match["appearance_tags"]
+        assert "heart of string" in match["appearance_tags"]
+        assert "third eye is closed" in (match.get("appearance_summary") or "")
+        rendered = format_character_result(res)
+        assert "外观说明（Wiki）:" in rendered and "third eye is closed" in rendered
+        assert "disembodied_linked_eye" in rendered and "而非长在额头上" in rendered
+        await service.close()
+    finally:
+        await booru.close()
+
+
 async def main():
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -399,6 +460,7 @@ async def main():
         await check_booru()
         await check_wiki_fallback(root / "wiki")
         await check_learned_names_and_colors()
+        await check_wiki_disembodied_and_posts(root / "disembodied")
     print(
         "character lookup identity / ambiguity / reference / cache / override / no-post regressions OK"
     )
