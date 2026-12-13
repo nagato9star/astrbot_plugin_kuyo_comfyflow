@@ -673,12 +673,14 @@ class ComfyUIClient:
         return result
 
     @staticmethod
-    def _clean_description(value: Any, limit: int = 480) -> str:
+    def _clean_description(value: Any, limit: int | None = None) -> str:
         if value is None:
             return ""
         text = html.unescape(re.sub(r"<[^>]+>", " ", str(value)))
         text = re.sub(r"\s+", " ", text).strip()
-        return text if len(text) <= limit else text[:limit].rstrip() + "…"
+        if limit is None or limit <= 0 or len(text) <= limit:
+            return text
+        return text[:limit].rstrip() + "…"
 
     @classmethod
     def _lora_categories(cls, tags: list[str]) -> list[str]:
@@ -703,10 +705,10 @@ class ComfyUIClient:
             try:
                 parsed = json.loads(text)
             except (TypeError, ValueError):
-                return ComfyUIClient._clean_description(text, 240)
+                return ComfyUIClient._clean_description(text, 4000)
             if isinstance(parsed, dict):
                 return parsed or None
-            return ComfyUIClient._clean_description(text, 240)
+            return ComfyUIClient._clean_description(text, 4000)
         return None
 
     @classmethod
@@ -767,7 +769,7 @@ class ComfyUIClient:
             metadata.get("usage_tips") or fallback.get("usage_tips")
         )
         notes = cls._clean_description(
-            metadata.get("notes") or fallback.get("notes"), 240
+            metadata.get("notes") or fallback.get("notes"), 6000
         )
         base_model = (
             metadata.get("base_model")
@@ -791,18 +793,20 @@ class ComfyUIClient:
 
         result: dict[str, Any] = {}
         if trigger_words:
-            result["trigger_words"] = trigger_words[: cls.TRIGGER_TOP_N]
+            # Explicit trigger words (Civitai trainedWords / ss_activation_tags) can exceed 12 on multi-character packs.
+            cap = cls.TRIGGER_TOP_N if source in {"tag_frequency", "dataset"} else 64
+            result["trigger_words"] = trigger_words[:cap]
         if source:
             result["source"] = source
         if categories:
             result["categories"] = categories
         if tags:
-            result["tags"] = tags[:24]
+            result["tags"] = tags[:64]
         if model_name:
-            result["model_name"] = cls._clean_description(model_name, 160)
+            result["model_name"] = cls._clean_description(model_name, 200)
         if base_model:
-            result["base_model"] = cls._clean_description(base_model, 80)
-        description = cls._clean_description(description)
+            result["base_model"] = cls._clean_description(base_model, 120)
+        description = cls._clean_description(description, 6000)
         if description:
             result["description"] = description
         if usage_tips:
@@ -926,27 +930,64 @@ class ComfyUIClient:
         self._set_lora_manager_available(True)
         return self._index_lora_manager_items(items)
 
+    async def _fetch_lora_manager_metadata_by_path(self, file_path: str) -> dict | None:
+        resp = await self._request_with_retry(
+            "GET",
+            "/api/lm/loras/metadata",
+            params={"file_path": file_path},
+            attempts=1,
+            log_errors=False,
+        )
+        if resp is None:
+            return None
+        try:
+            data = resp.json()
+        except ValueError:
+            return None
+        if isinstance(data, dict):
+            metadata = data.get("metadata")
+            if isinstance(metadata, dict):
+                self._set_lora_manager_available(True)
+                return metadata
+        return None
+
     async def get_lora_manager_metadata(self, filename: str) -> dict | None:
         """Fetch one LoRA Manager record for model-info fallback."""
         if not self._lora_manager_probe_allowed():
             return None
-        resp = await self._request_with_retry(
-            "GET",
-            "/api/lm/loras/metadata",
-            params={"file_path": filename},
-            attempts=1,
-            log_errors=False,
-        )
-        if resp is not None:
-            try:
-                data = resp.json()
-            except ValueError:
-                data = None
-            if isinstance(data, dict):
-                metadata = data.get("metadata")
-                if isinstance(metadata, dict):
-                    self._set_lora_manager_available(True)
-                    return metadata
+        direct_meta = await self._fetch_lora_manager_metadata_by_path(filename)
+        if direct_meta and any(
+            direct_meta.get(k) not in (None, "", [], {})
+            for k in ("notes", "modelDescription", "description", "trainedWords", "usage_tips")
+        ):
+            return direct_meta
+
+        # LoRA Manager's /metadata & /model-description require full server file_path rather than
+        # ComfyUI's relative lora_name; resolve full entry & file_path from /api/lm/loras/list.
+        catalog_entry: dict | None = None
+        if self._lora_manager_available is not False:
+            catalog = await self.get_lora_manager_catalog()
+            for key in self._lora_key_variants(filename):
+                if key in catalog:
+                    catalog_entry = catalog[key]
+                    break
+        if catalog_entry:
+            merged = dict(catalog_entry)
+            server_path = str(catalog_entry.get("file_path") or "").strip()
+            if server_path and server_path != filename:
+                by_server_path = await self._fetch_lora_manager_metadata_by_path(server_path)
+                if by_server_path:
+                    for key, value in by_server_path.items():
+                        if value not in (None, "", [], {}):
+                            merged[key] = value
+            if direct_meta:
+                for key, value in direct_meta.items():
+                    if value not in (None, "", [], {}):
+                        merged[key] = value
+            return merged
+
+        if direct_meta is not None:
+            return direct_meta
 
         # Older LoRA Manager versions expose the pieces separately.
         pieces: dict[str, Any] = {}
@@ -1484,7 +1525,7 @@ class ComfyUIClient:
         if task is not None and not task.done():
             await asyncio.shield(task)
         cached = self._load_cache()
-        if cached and not cached.get("lora_metadata_v4"):
+        if cached and (not cached.get("lora_metadata_v4") or not cached.get("lora_metadata_v5")):
             if self._full_metadata_task is None or self._full_metadata_task.done():
                 self._full_metadata_task = asyncio.create_task(self._enrich_catalog(full=True))
             await asyncio.shield(self._full_metadata_task)
@@ -1663,6 +1704,7 @@ class ComfyUIClient:
                         "from_node_catalog": from_node_catalog,
                         "lora_metadata_v3": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_metadata_v3")),
                         "lora_metadata_v4": bool(retain_enrichment and (cached or {}).get("lora_metadata_v4")),
+                        "lora_metadata_v5": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_metadata_v5")),
                         "lora_catalog_ready": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_catalog_ready")),
                     }
                     self._save_cache(cached)
@@ -1680,7 +1722,12 @@ class ComfyUIClient:
 
     def _start_metadata_refresh(self) -> None:
         cached = self._memory_cache
-        if self._closed or not cached or cached.get("lora_metadata_v3") is True or cached.get("lora_catalog_ready"):
+        if (
+            self._closed
+            or not cached
+            or (cached.get("lora_metadata_v3") is True and cached.get("lora_metadata_v5") is True)
+            or (cached.get("lora_catalog_ready") and cached.get("lora_metadata_v5") is True)
+        ):
             return
         if self._metadata_task is None or self._metadata_task.done():
             self._metadata_task = asyncio.create_task(self._enrich_catalog())
@@ -1720,6 +1767,7 @@ class ComfyUIClient:
                         updated["resources"]["embeddings"] = embeddings
                     updated["lora_metadata_v3"] = full
                     updated["lora_metadata_v4"] = full or bool(updated.get("lora_metadata_v4"))
+                    updated["lora_metadata_v5"] = True
                     updated["lora_catalog_ready"] = True
                     self._save_cache(updated)
         except Exception as e:

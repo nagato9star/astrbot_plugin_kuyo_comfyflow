@@ -134,6 +134,7 @@ class StudioApi:
         prompt_kb: PromptKnowledgeBase | None = None,
         optimize_use_rag: bool = True,
         optimizer_system_prompt: str = "",
+        character_lookup: Any = None,
     ) -> None:
         self.client = client
         self.builder = builder
@@ -150,6 +151,7 @@ class StudioApi:
         self.prompt_kb = prompt_kb
         self.optimize_use_rag = optimize_use_rag
         self.optimizer_system_prompt = optimizer_system_prompt
+        self.character_lookup = character_lookup
         self.profiles = profiles
         self.config_defaults = config_defaults or {}
         self.auto_trigger_words = auto_trigger_words
@@ -181,6 +183,11 @@ class StudioApi:
                 system_stats = await self.client.get_system_stats()
             except Exception as e:
                 logger.warning(f"[ComfyUIDirect] 状态接口取资源失败: {e}")
+        prompt_db = (
+            await asyncio.to_thread(self.prompt_kb.stats)
+            if self.prompt_kb is not None
+            else None
+        )
         return _json(
             {
                 "ok": True,
@@ -189,6 +196,7 @@ class StudioApi:
                 "from_cache": from_cache,
                 "resources": resources,
                 "system_stats": system_stats,
+                "prompt_db": prompt_db,
                 "sampler_names": SAMPLER_NAMES,
                 "schedulers": SCHEDULERS,
                 "default_workflow": self.builder.default_workflow,
@@ -1005,8 +1013,14 @@ class StudioApi:
                 artist_hint=artist_hint,
                 aspect_hint=aspect_hint,
                 focus=focus,
+                loras=data.get("loras"),
                 use_rag=use_rag,
+                auto_sync_kb=self.optimize_use_rag,
                 families=self.families,
+                builder=self.builder,
+                profiles=self.profiles,
+                comfy_client=self.client,
+                character_lookup=self.character_lookup,
                 client=client,
                 kb=self.prompt_kb,
                 system_prompt_override=self.optimizer_system_prompt,
@@ -1070,6 +1084,7 @@ def register_web_apis(
     prompt_kb: PromptKnowledgeBase | None = None,
     optimize_use_rag: bool = True,
     optimizer_system_prompt: str = "",
+    character_lookup: Any = None,
 ) -> None:
     if store is None or output_dir is None:
         logger.error("[ComfyUIDirect] WebUI 缺少 recipe store，跳过注册")
@@ -1094,6 +1109,7 @@ def register_web_apis(
         prompt_kb=prompt_kb,
         optimize_use_rag=optimize_use_rag,
         optimizer_system_prompt=optimizer_system_prompt,
+        character_lookup=character_lookup,
     )
     routes = [
         ("/status", api.status, ["GET"], "ComfyUI 状态"),

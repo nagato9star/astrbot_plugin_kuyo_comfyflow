@@ -404,8 +404,8 @@
   "prompt_studio_db_path": {
     "type": "string",
     "default": "",
-    "description": "本地二次元词库 studio.db 路径（可选）",
-    "hint": "可直接填已有的 studio.db 路径（如 D:\\ai\\comfy-prompt-studio\\studio.db）直接复用；留空则使用插件数据目录，可通过 Studio 接口一键同步。"
+    "description": "自定义二次元词库路径（留空自动自建）",
+    "hint": "默认留空即可：启用词库 RAG 时插件会在数据目录自动下载并自建 prompt_studio.db（也可在工作台查看/重建）；仅需复用外部已有词库文件时才填写。"
   },
   "interrogate_api_base": {
     "type": "string",

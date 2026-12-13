@@ -385,9 +385,91 @@ async def outputs_and_scope(root):
     print("session task isolation / active download guard / global GPU and queue diagnostics OK")
 
 
+async def untruncated_lora_metadata():
+    long_notes = (
+        "Acceleration LoRA note prefix. " + ("detail_segment " * 40) + "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5"
+    )
+    long_desc = (
+        "<p>Rich HTML Civitai description. </p>" + ("sentence_block " * 55) + "END_OF_DESC_MARKER"
+    )
+    many_triggers = [f"trig_{i:02d}" for i in range(20)]
+    norm = ComfyUIClient.normalize_lora_metadata({
+        "notes": long_notes,
+        "modelDescription": long_desc,
+        "civitai": {"trainedWords": many_triggers},
+        "usage_tips": "use strength 1.0 with euler/simple and custom tail tips " + ("tip " * 60) + "END_TIP",
+    })
+    assert "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5" in norm["notes"]
+    assert "END_OF_DESC_MARKER" in norm["description"]
+    assert "END_TIP" in norm["usage_tips"]
+    assert len(norm["trigger_words"]) == 20 and norm["trigger_words"][-1] == "trig_19"
+
+    # Relative path model_info resolves catalog entry + server file_path metadata without 240-char truncation.
+    def handler(req):
+        if req.url.path == "/api/lm/loras/list":
+            return httpx.Response(200, json={
+                "items": [{
+                    "file_name": "turbo.safetensors",
+                    "file_path": "G:/ComfyUI/models/loras/Moss/turbo.safetensors",
+                    "notes": long_notes,
+                    "usage_tips": '{"strength": 1.0}',
+                    "tags": ["tool", "moss"],
+                    "civitai": {"trainedWords": many_triggers},
+                }],
+                "total_pages": 1,
+            })
+        if req.url.path == "/api/lm/loras/metadata":
+            if req.url.params.get("file_path") == "G:/ComfyUI/models/loras/Moss/turbo.safetensors":
+                return httpx.Response(200, json={"metadata": {"description": long_desc}})
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    class MetaClient(ComfyUIClient):
+        resource_family_rules = []
+
+        async def generation_resources(self, **kwargs):
+            return {
+                "unet_name": [],
+                "lora_name": ["Moss/turbo.safetensors"],
+                "lora_meta": {"Moss/turbo.safetensors": norm},
+            }
+
+        async def catalog_resources(self, force_refresh=False):
+            return await self.generation_resources()
+
+        async def selected_lora_metadata(self, resources, names, **kwargs):
+            return resources
+
+    client = MetaClient(host="comfy", port=8188)
+    client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url=client.base_url)
+    try:
+        lm_meta = await client.get_lora_manager_metadata("Moss/turbo.safetensors")
+        assert lm_meta and "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5" in lm_meta["notes"]
+        assert "END_OF_DESC_MARKER" in lm_meta["description"]
+
+        tool = ComfyuiLookupTool(client=client)
+        detailed_page = await tool.call(None, type="lora", model_family="moss", detail=True)
+        assert "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5" in detailed_page
+        assert "END_OF_DESC_MARKER" in detailed_page
+        assert "trig_19" in detailed_page
+
+        compact_page = await tool.call(None, type="lora", model_family="moss", detail=False)
+        assert "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5" not in compact_page
+        assert "END_OF_DESC_MARKER" not in compact_page
+
+        model_info = await tool.call(None, type="model_info", query="Moss/turbo.safetensors")
+        assert "TAIL_MARKER_MODEL_SAMPLING_SHIFT_5" in model_info
+        assert "END_OF_DESC_MARKER" in model_info
+        assert "trig_19" in model_info
+    finally:
+        await client.close()
+    print("untruncated LoRA metadata / detail paging / catalog file_path resolution OK")
+
+
 async def main():
     await model_folder_routes()
     await resources_and_sources()
+    await untruncated_lora_metadata()
     with tempfile.TemporaryDirectory() as directory:
         await recipe_discovery(Path(directory) / "recipes")
         await outputs_and_scope(Path(directory))

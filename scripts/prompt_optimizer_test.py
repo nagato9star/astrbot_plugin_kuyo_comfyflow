@@ -236,11 +236,156 @@ async def test_optimize_direct_cloud_api_and_tool():
     print("  optimize direct cloud API + tool + Studio API OK")
 
 
+async def test_rich_injection_and_kb_mirror_autobuild():
+    import comfyflow.resources.prompt_db as prompt_db_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        workflows_dir = root / "workflows"
+        workflows_dir.mkdir(parents=True, exist_ok=True)
+        wf = {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "moss_base_turbo_v1_int8_convrot.safetensors"}},
+            "2": {"class_type": "Power Lora Loader (rgthree)", "inputs": {
+                "lora_1": {"on": True, "lora": "Moss\\加速\\moss_sft_turbo_v1_comfy_fused_qkv.safetensors", "strength": 1.0},
+            }},
+            "3": {"class_type": "CR Prompt Text", "inputs": {"prompt": ""}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "3d, blurry, watermark"}},
+            "5": {"class_type": "KSampler", "inputs": {"steps": 10, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple"}},
+        }
+        (workflows_dir / "moss_turbo.json").write_text(json.dumps(wf), encoding="utf-8")
+
+        from comfyflow.clients.comfyui import ComfyUIClient
+        from comfyflow.resources.characters import CharacterTagLookup
+        from comfyflow.workflows.registry import WorkflowProfileStore
+
+        comfy_client = ComfyUIClient(host="comfy", port=8188, cache_file=root / "cache.json")
+        comfy_client._memory_cache = {
+            "resources": {
+                "lora_meta": {
+                    "Moss\\加速\\moss_sft_turbo_v1_comfy_fused_qkv.safetensors": {
+                        "notes": "Acceleration LoRA for MOSS SFT at strength 1.0, 8-10 steps.",
+                    },
+                    "Moss\\质感\\cool_stocking.safetensors": {
+                        "trigger_words": ["@cool color"],
+                        "notes": "Use with delicate stocking fiber texture.",
+                    },
+                }
+            }
+        }
+        builder = WorkflowBuilder(Path(__file__).resolve().parents[1], custom_dir=workflows_dir)
+        profiles = WorkflowProfileStore(root / "profiles.json")
+        families = ModelFamilyRegistry([
+            {"name": "moss", "workflow": "moss_turbo", "prompt_style": "natural", "description": "高画质自然语言二次元与摄影"}
+        ])
+
+        class StubCharLookup(CharacterTagLookup):
+            pass
+
+        koishi_names = root / "koishi_names.json"
+        koishi_names.write_text(json.dumps({"komeiji_koishi": {"zh_hans": "古明地恋"}}), encoding="utf-8")
+        char_lookup = StubCharLookup(root / "char_cache", enabled=False, names_file=str(koishi_names), reference_url="https://animadex.net")
+        char_lookup.details["komeiji_koishi"] = {
+            "reference_url": "https://animadex.net",
+            "saved_at": 9999999999.0,
+            "wiki_enriched": True,
+            "appearance_source": "AnimaDex + Danbooru 角色 Wiki",
+            "appearance_tags": ["disembodied linked eye", "green hair", "green eyes", "heart of string"],
+            "appearance_summary": "Her third eye is closed and tied in a heart of string.",
+            "copyright": "touhou",
+        }
+        await char_lookup._load_names(allow_download=False)
+
+        captured: list[dict] = []
+
+        def llm_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured.append(body)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps({
+                    "trigger": "@cool color",
+                    "artist": "",
+                    "positive": "2D anime illustration, cool moonlight, komeiji koishi in a bunny suit with closed disembodied eye on chest",
+                    "negative": "",
+                    "size": "portrait",
+                })}}]},
+            )
+
+        client = VisionInterrogateClient(
+            api_base="https://api.deepseek.com/v1",
+            api_key="sk-test",
+            api_model="deepseek-chat",
+            retry_delay=0.01,
+        )
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))
+        try:
+            tool = ComfyuiReversePromptTool(
+                vision=client,
+                prompt_kb=PromptKnowledgeBase(root / "kb_data"),
+                output_dir=root,
+                shared={},
+                families=families,
+                builder=builder,
+                profiles=profiles,
+                comfy_client=comfy_client,
+                character_lookup=char_lookup,
+            )
+            out = await tool.call(
+                None,
+                mode="optimize",
+                idea="画个兔女郎古明地恋",
+                model_family="moss",
+                loras=["Moss\\质感\\cool_stocking.safetensors"],
+                use_rag=False,
+            )
+            sys_msg = captured[-1]["messages"][0]["content"]
+            user_msg = captured[-1]["messages"][1]["content"]
+            assert "Model Family Practical Guide" in sys_msg and "<|style_and_camera|>" in sys_msg
+            assert "moss_base_turbo_v1_int8_convrot.safetensors" in user_msg
+            assert "Workflow Built-in LoRA" in user_msg and "moss_sft_turbo_v1_comfy_fused_qkv" in user_msg
+            assert "Requested Active LoRA" in user_msg and "@cool color" in user_msg and "delicate stocking fiber texture" in user_msg
+            assert "komeiji_koishi" in user_msg and "third eye is closed" in user_msg and "而非长在额头上" in user_msg
+            assert "已注入上下文：" in out and "家族指南(moss)" in out and "工作流(moss_turbo:moss_base_turbo_v1_int8_convrot.safetensors)" in out
+            assert "角色参考(komeiji_koishi)" in out
+        finally:
+            await client.close()
+            await comfy_client.close()
+            await char_lookup.close()
+
+        # Self-building DB with GitHub mirror fallback (offline MockTransport)
+        seen_urls: list[str] = []
+
+        def kb_handler(req: httpx.Request) -> httpx.Response:
+            seen_urls.append(str(req.url))
+            if req.url.host == "raw.githubusercontent.com":
+                return httpx.Response(503)
+            if "Anima2B_Artist_Index_59k.txt" in req.url.path:
+                return httpx.Response(200, text="@ciloranko\n@ask\\(askzy\\)\n")
+            if "danbooru.csv" in req.url.path:
+                return httpx.Response(200, text="1girl,0,999999,\ndisembodied_linked_eye,0,12000,third eye\n")
+            return httpx.Response(200, json={"entries": [{"title": "逆光", "tags": "backlighting, rim_light", "path": ["光影"]}]})
+
+        orig_client_cls = prompt_db_mod.httpx.Client
+        prompt_db_mod.httpx.Client = lambda **kw: orig_client_cls(transport=httpx.MockTransport(kb_handler), **{k: v for k, v in kw.items() if k != "transport"})
+        try:
+            kb = PromptKnowledgeBase(root / "auto_kb")
+            assert not kb.exists()
+            st = await kb.ensure_ready()
+            assert st["ready"] is True and st["artists"] == 2 and st["tags"] == 2 and st["lexicon"] >= 1
+            assert any("cdn.jsdelivr.net" in u for u in seen_urls)
+            assert kb.exists()
+        finally:
+            prompt_db_mod.httpx.Client = orig_client_cls
+
+    print("  rich guide/workflow/LoRA/character injection + mirror self-build KB OK")
+
+
 async def main():
     print("Running prompt optimizer tests...")
     test_prompt_kb_search_and_rag()
     test_engine_resolution()
     await test_optimize_direct_cloud_api_and_tool()
+    await test_rich_injection_and_kb_mirror_autobuild()
     print("All prompt optimizer tests passed!")
 
 

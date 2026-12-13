@@ -114,7 +114,7 @@ class DanbooruClient:
         if artist is None:
             return None
         posts = await self._get(
-            "/posts.json", {"tags": f"artist:{artist['name']}", "limit": limit}
+            "/posts.json", {"tags": artist["name"], "limit": limit}
         ) if limit > 0 else []
         return {
             "artist": artist["name"],
@@ -129,7 +129,7 @@ class DanbooruClient:
         if tag is None:
             return None
         posts = await self._get(
-            "/posts.json", {"tags": f"character:{tag['name']}", "limit": limit}
+            "/posts.json", {"tags": tag["name"], "limit": limit}
         ) if limit > 0 else []
         return {
             "character": tag["name"],
@@ -160,29 +160,73 @@ class DanbooruClient:
         return [{"tag": row["title"], "names": row.get("other_names") or [], "source": "Danbooru Wiki 别名"}
                 for row in data if isinstance(row, dict) and row.get("title")]
 
-    async def character_wiki_appearance(self, tag: str) -> list[str]:
-        """读取精确角色条目的 Wiki 外观链接，避开衍生角色与作品取样。"""
+    _WIKI_APPEARANCE_TAG_RE = re.compile(
+        r"(?:(?:[a-z0-9-]+_){1,4})?"
+        r"(?:hair|eyes?|eyeball|eyepatch|eyewear|glasses|goggles|bangs|ponytail|twintails|braid|ahoge|"
+        r"halo|wings|horns?|tail|ears?|fangs?|jacket|coat|shirt|blouse|sweater|hoodie|vest|dress|skirt|"
+        r"shorts|trousers|pants|gloves|cuffs|thighhighs|stockings|socks|leggings|footwear|boots|shoes|heels|sandals|"
+        r"hat|cap|beret|helmet|hood|crown|tiara|bow|ribbon|ornament|hairband|headband|hairpin|"
+        r"collar|sleeves?|buttons?|choker|scarf|cape|cloak|apron|belt|strap|mask|"
+        r"disembodied_linked_eye|disembodied_eye|third_eye|heart_of_string)"
+    )
+    _WIKI_SUMMARY_CUE_RE = re.compile(
+        r"(?:hair|eyes?|closed|third eye|disembodied|heart of string|string|cord|chest|"
+        r"wears|outfit|hat|bow|ribbon|shirt|blouse|dress|skirt|coat|jacket|boots|shoes|"
+        r"gloves|stockings|thighhighs|wings|horns?|tail|ears?|glasses|mask|scarf|buttons?|sleeves?)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _clean_wiki_prose(cls, prose_blocks: list[str], limit: int = 800) -> str:
+        text = "\n".join(prose_blocks)
+        text = re.sub(r"(?im)^[ \t]*\*?[ \t]*!(?:post|thumb|pool)\b[^\r\n]*", "", text)
+        text = re.sub(r"\"([^\"\r\n]+)\":https?://\S+", r"\1", text)
+        text = re.sub(
+            r"\[\[([^\]|\r\n]+)\|([^\]\r\n]*)\]\]",
+            lambda m: (m.group(2).strip() or m.group(1).strip()),
+            text,
+        )
+        text = re.sub(r"\[\[([^\]\r\n]+)\]\]", r"\1", text)
+        text = re.sub(r"\[/?(?:i|b|u|s|spoiler|expand|tn)\]", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            return ""
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+        selected = [s for s in sentences if cls._WIKI_SUMMARY_CUE_RE.search(s)]
+        summary = " ".join(selected or sentences[:2]).strip()
+        return summary if len(summary) <= limit else summary[:limit].rstrip() + "…"
+
+    async def character_wiki_details(self, tag: str) -> dict[str, Any]:
+        """读取精确角色条目的 Wiki 外观标签与简要外观说明，避开衍生角色与作品取样。"""
         rows = await self._get("/wiki_pages.json", {
             "search[title]": tag, "only": "title,body", "limit": 1,
         })
         if not isinstance(rows, list) or len(rows) != 1:
-            return []
+            return {"tags": [], "summary": ""}
         row = rows[0]
         if not isinstance(row, dict) or str(row.get("title") or "").casefold() != tag.casefold():
-            return []
+            return {"tags": [], "summary": ""}
         sections = re.split(r"(?im)^h[1-6]\.\s+([^\r\n]+)\r?\n", str(row.get("body") or ""))
         prose = [sections[0], *(body for title, body in zip(sections[1::2], sections[2::2])
-                                if title.strip().casefold() in {"appearance", "default appearance", "design"})]
+                                if title.strip().casefold() in {"appearance", "default appearance", "design", "physical appearance", "outfit"})]
         tags = dict.fromkeys(
             "_".join(link.casefold().split())
             for link in re.findall(r"\[\[([^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\]", "\n".join(prose))
         )
-        appearance = re.compile(
-            r"(?:(?:[a-z0-9-]+_){1,3})?"
-            r"(?:hair|eyes|bangs|ponytail|twintails|braid|halo|wings|jacket|coat|shirt|dress|skirt|"
-            r"shorts|trousers|gloves|thighhighs|stockings|footwear|boots|strap|eyewear|horns|tail)"
-        )
-        return [tag.replace("_", " ") for tag in tags if appearance.fullmatch(tag)][:20]
+        appearance_tags = [
+            tag_name.replace("_", " ")
+            for tag_name in tags
+            if self._WIKI_APPEARANCE_TAG_RE.fullmatch(tag_name)
+        ][:32]
+        return {
+            "tags": appearance_tags,
+            "summary": self._clean_wiki_prose(prose),
+        }
+
+    async def character_wiki_appearance(self, tag: str) -> list[str]:
+        """读取精确角色条目的 Wiki 外观链接，避开衍生角色与作品取样。"""
+        details = await self.character_wiki_details(tag)
+        return list(details.get("tags") or [])
 
     @staticmethod
     def aggregate_tags(posts: list[dict], top: int = 15) -> list[tuple[str, int]]:
