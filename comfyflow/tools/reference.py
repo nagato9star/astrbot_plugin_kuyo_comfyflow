@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import json
+import re
 from typing import Any
 from astrbot.api import FunctionTool
 from astrbot.core.agent.run_context import ContextWrapper
@@ -360,9 +363,13 @@ def _civitai_norm_period(raw: Any) -> str:
     return _CIVITAI_PERIODS.get(str(raw or "").strip().casefold(), "AllTime")
 
 
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def _truncate(s: str, n: int) -> str:
-    s = " ".join(str(s or "").split())
-    return s if len(s) <= n else s[:n] + "…"
+    text = html.unescape(_HTML_TAG_RE.sub(" ", str(s or "")))
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n] + "…"
 
 
 def _meta_first(meta: dict, *keys: str) -> Any:
@@ -614,18 +621,19 @@ class ComfyuiCivitaiSearchTool(FunctionTool[AstrAgentContext]):
                 query, limit=min(max(limit, 3), 5), sort="Highest Rated",
                 period=period, base_models=base_models, nsfw=nsfw,
             )
-            for m in models[:4]:
+            async def _fetch_model_images(m: dict) -> list[dict]:
                 versions = m.get("modelVersions") or []
                 v0 = versions[0] if versions and isinstance(versions[0], dict) else None
                 vid = self._int_or_none(v0.get("id") if v0 else None)
                 if vid is None:
-                    continue
+                    return []
                 m_name = str(m.get("name") or "")
                 b_model = str(v0.get("baseModel") or "")
                 batch = await self.client.search_images(
                     "", limit=min(max(limit * 2, 6), 12), nsfw=nsfw,
                     sort=sort, period=period, model_version_id=vid,
                 )
+                collected: list[dict] = []
                 for img in batch:
                     row = dict(img)
                     row.setdefault("modelName", m_name)
@@ -633,12 +641,15 @@ class ComfyuiCivitaiSearchTool(FunctionTool[AstrAgentContext]):
                         row["baseModel"] = b_model
                     if not row.get("modelVersionId"):
                         row["modelVersionId"] = vid
-                    items.append(row)
+                    collected.append(row)
                 if not any(_has_recipe_meta(x) for x in batch):
                     v_detail = await self.client.get_model_version(vid)
-                    items.extend(self._filter_version_images(v_detail, nsfw, model_name=m_name))
-                if sum(1 for x in items if _has_recipe_meta(x)) >= limit:
-                    break
+                    collected.extend(self._filter_version_images(v_detail, nsfw, model_name=m_name))
+                return collected
+
+            batches = await asyncio.gather(*(_fetch_model_images(m) for m in models[:4]))
+            for batch_rows in batches:
+                items.extend(batch_rows)
         items = self._pick_recipe_images(items, limit)
         if not items:
             return f"civitai 未找到相关图片：{query or f'version {version_id}'}"
@@ -792,6 +803,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
     character_lookup: CharacterTagLookup | None = None
     client: ComfyUIClient | None = None
     store: RecipeStore | None = None
+    prompt_kb: Any = None
 
     async def _resources(self, kind: str, query: str, kwargs: dict) -> str:
         if self.client is None:
@@ -919,7 +931,17 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                 == canonical_family(family)
             ]
         if len(matches) != 1:
-            return "未找到唯一匹配模型；请指定 types、model_family 和含目录的完整文件名，或用 type=model/lora 浏览。"
+            if len(matches) > 1:
+                preview = "、".join(name for _, name in matches[:6])
+                return f"匹配到多个模型（共 {len(matches)} 个）：{preview}。请指定 types、model_family 或含目录的完整文件名。"
+            pool = [
+                name
+                for kind in kinds
+                for name in (resources.get("lora_name" if kind == "lora" else "unet_name") or [])
+            ]
+            near = [name for name, _, _ in filename_matches(pool, query, include_near=True)[:5]]
+            hint = f" 近似候选：{'、'.join(near)}。" if near else ""
+            return f"未找到唯一匹配模型「{query}」；请指定 types、model_family 和含目录的完整文件名，或用 type=model/lora 浏览。{hint}"
         kind, filename = matches[0]
         found, evidence = resource_family(filename, metadata_for(resources, kind).get(filename), rules, kind)
         detail = await _local_model_info(
@@ -968,9 +990,40 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                 return sample if posts_only else f"{identity}\n\n{sample}"
             if not detail and self.animadex is not None:
                 return await lookup_animadex(self.animadex, kind, query, kwargs.get("page", 1))
-        return await lookup_booru(
+        if source == "auto" and kind == "artist" and not detail and self.prompt_kb is not None and self.prompt_kb.exists():
+            try:
+                local_artists = (await asyncio.to_thread(self.prompt_kb.search, query, "artists", 5)).get("artists") or []
+            except Exception:
+                local_artists = []
+            clean_q = query.lstrip("@").strip().replace("_", " ").casefold()
+            exact_local = [
+                row for row in local_artists
+                if str(row.get("name_plain") or "").replace("_", " ").casefold() == clean_q
+                or str(row.get("tag") or "").lstrip("@").replace("_", " ").casefold() == clean_q
+            ]
+            if exact_local:
+                top = exact_local[0]
+                return (
+                    f"【画师（本地 Anima 59k 词库）】{top['tag']}\n"
+                    f"规范写法：{top['tag']}（Anima 热度排名 #{top.get('rank_order', '?')}；可直接用于 artist 参数）"
+                )
+        booru_res = await lookup_booru(
             self.danbooru, self.gelbooru, kind, query,
             source="danbooru" if source == "auto" else source,
             detail=detail, sample_limit=kwargs.get("sample_limit", 30),
             artist_gallery=self.animadex.gallery_artist if source == "auto" and kind == "artist" and self.animadex else None,
         )
+        if (
+            kind == "artist"
+            and ("未找到" in booru_res or "失败" in booru_res)
+            and self.prompt_kb is not None
+            and self.prompt_kb.exists()
+        ):
+            try:
+                local_artists = (await asyncio.to_thread(self.prompt_kb.search, query, "artists", 5)).get("artists") or []
+            except Exception:
+                local_artists = []
+            if local_artists:
+                shown = "、".join(f"{r['tag']}(#{r.get('rank_order', '?')})" for r in local_artists[:5])
+                return f"{booru_res}\n本地 Anima 59k 画师词库候选：{shown}"
+        return booru_res

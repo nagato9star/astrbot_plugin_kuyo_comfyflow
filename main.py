@@ -73,6 +73,7 @@ DEFAULT_WORKFLOW = "anima-v3"
 LLM_UNSAFE_TOOLS = {
     "comfyui_upload_file",
     "comfyui_free_memory",
+    "comfyui_validate_workflow",
 }
 
 
@@ -125,7 +126,7 @@ def parse_default_lora(raw: Any) -> str:
     "astrbot_plugin_kuyo_comfyflow",
     "长门九曜",
     "局域网直连ComfyUI API，按模型家族路由工作流并支持快捷配方",
-    "2.10.0",
+    "2.13.1",
 )
 class ComfyUIDirectPlugin(Star):
     """通过局域网直连ComfyUI API生成图片和查询模型。"""
@@ -338,6 +339,7 @@ class ComfyUIDirectPlugin(Star):
             profiles=self._profiles,
             comfy_client=self._client,
             character_lookup=self._character_lookup,
+            recipe_store=self._store,
         )
         self._reverse_prompt_tool.refresh_schema()
         self._draw_tool.on_schema_change = self._recipe_draw_tool.refresh_schema
@@ -349,16 +351,18 @@ class ComfyUIDirectPlugin(Star):
             client=self._client,
             character_lookup=self._character_lookup,
             store=self._store,
+            prompt_kb=self._prompt_kb,
         )
 
-        recipe_tool = ComfyuiRecipeTool(
+        self._recipe_tool = ComfyuiRecipeTool(
             store=self._store,
             allow_delete=allow_llm_unsafe_tools,
             builder=self._builder,
             default_workflow=self._builder.default_workflow,
             families=self._families,
+            on_schema_change=self._recipe_draw_tool.refresh_schema,
         )
-        recipe_tool.refresh_schema()
+        self._recipe_tool.refresh_schema()
 
         tools = [
             self._draw_tool,
@@ -372,7 +376,7 @@ class ComfyUIDirectPlugin(Star):
             ComfyuiFreeMemoryTool(client=self._client),
             ComfyuiValidateWorkflowTool(client=self._client),
             ComfyuiUploadFileTool(client=self._client),
-            recipe_tool,
+            self._recipe_tool,
         ]
         for t in tools:
             if t.name in LLM_UNSAFE_TOOLS and not allow_llm_unsafe_tools:
@@ -406,6 +410,8 @@ class ComfyUIDirectPlugin(Star):
                 optimize_use_rag=self._optimize_use_rag,
                 optimizer_system_prompt=self._optimizer_system_prompt,
                 character_lookup=self._character_lookup,
+                reverse_prompt_tool=self._reverse_prompt_tool,
+                recipe_tool=self._recipe_tool,
             )
         except Exception as e:
             logger.error(f"[ComfyUIDirect] WebUI 接口注册失败: {e}")
@@ -538,8 +544,20 @@ class ComfyUIDirectPlugin(Star):
             for path in job.get("paths", [])
         }
         if action in {"expired", "status"}:
+            import time as _time
+
             shared = self._generation_queue.shared
-            protected_paths.update(shared.get("last_image_paths", {}).values())
+            # 仅保护近期活跃会话的最后一张图，防止废弃群聊历史图永久绕过磁盘容量/天数清理
+            max_protect_age = max(1, min(self._cache_days or 7, 3)) * 86400
+            now = _time.time()
+            for raw_path in (shared.get("last_image_paths") or {}).values():
+                if not raw_path:
+                    continue
+                try:
+                    if now - Path(raw_path).stat().st_mtime <= max_protect_age:
+                        protected_paths.add(raw_path)
+                except OSError:
+                    continue
             protected_paths.update(
                 result["path"]
                 for result in shared.get("web_result_cache", {}).values()
@@ -597,4 +615,5 @@ class ComfyUIDirectPlugin(Star):
         await self._vision.close()
         if self._optimizer_client is not None:
             await self._optimizer_client.close()
+        await self._prompt_kb.close()
         logger.info("[ComfyUIDirect] 已卸载，连接已关闭")

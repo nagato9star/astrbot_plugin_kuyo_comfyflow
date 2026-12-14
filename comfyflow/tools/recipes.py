@@ -65,7 +65,6 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
                 "denoise": {"type": "number", "description": "降噪强度"},
                 "width": {"type": "number", "description": "宽度"},
                 "height": {"type": "number", "description": "高度"},
-                "seed": {"type": "number", "description": "种子"},
             },
         }
     )
@@ -74,6 +73,7 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
     builder: WorkflowBuilder | None = None
     default_workflow: str = ""
     families: ModelFamilyRegistry | None = None
+    on_schema_change: Any = None
 
     def refresh_schema(self) -> None:
         actions = ["save", "list", "load"] + (["delete"] if self.allow_delete else [])
@@ -117,15 +117,19 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
             if not self.allow_delete:
                 return "为避免模型误删配方，删除操作请在 Workflow Studio 中手动完成。"
             if self.store is not None and self.store.delete(name):
+                if callable(self.on_schema_change):
+                    self.on_schema_change()
                 return f"已删除配方: {name}"
-            return f"配方不存在: {name}"
+            available = "、".join(_recipe_enum(self.store))
+            return f"配方不存在: {name}" + (f"（当前可用：{available}）" if available else "")
 
         if action == "load":
             recipe = self.store.get(name) if self.store else None
             if recipe is None:
-                return f"配方不存在: {name}"
+                available = "、".join(_recipe_enum(self.store))
+                return f"配方不存在: {name}" + (f"（当前可用：{available}）" if available else "")
             defaults = recipe.get("defaults") or {}
-            info = {
+            raw_info = {
                 "name": recipe.get("name") or name,
                 "description": recipe.get("description") or "",
                 "model_family": recipe.get("family") or recipe_family(recipe),
@@ -138,10 +142,15 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
                 "sampler_name": defaults.get("sampler_name") or "",
                 "scheduler": defaults.get("scheduler") or "",
                 "denoise": defaults.get("denoise") or "",
+                "seed": defaults.get("seed") if defaults.get("seed") is not None else "",
                 "trigger_words": defaults.get("trigger_words") or "",
                 "artist": defaults.get("artist") or "",
                 "quality": defaults.get("quality") or "",
                 "negative_prompt": defaults.get("negative") or "",
+            }
+            info = {
+                k: v for k, v in raw_info.items()
+                if k in {"name", "model_family"} or v not in ("", None, [])
             }
             return "配方参数:\n" + json.dumps(info, ensure_ascii=False, indent=2)
 
@@ -162,12 +171,13 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
         else:
             parsed_loras = []
         defaults: dict[str, Any] = {}
-        for key in ("artist", "quality", "model", "sampler_name", "scheduler"):
+        for key in ("artist", "quality", "model", "sampler_name", "scheduler", "trigger_words"):
             v = kwargs.get(key)
             if v is not None and v != "":
                 defaults[key] = v
-        if kwargs.get("negative_prompt"):
-            defaults["negative"] = kwargs["negative_prompt"]
+        neg_val = kwargs.get("negative_prompt") or kwargs.get("negative")
+        if neg_val:
+            defaults["negative"] = neg_val
         if lora_val not in (None, ""):
             defaults["loras"] = parsed_loras
         for key in ("steps", "cfg", "denoise", "width", "height"):
@@ -183,6 +193,8 @@ class ComfyuiRecipeTool(FunctionTool[AstrAgentContext]):
                 "family": family.name,
                 "defaults": defaults,
             })
+            if callable(self.on_schema_change):
+                self.on_schema_change()
         except (ValueError, OSError) as e:
             return f"保存失败：{e}"
         return f"配方已保存: {name}（模型家族 {family.name}）"
@@ -255,7 +267,9 @@ class ComfyuiRecipeDrawTool(FunctionTool[AstrAgentContext]):
         recipe = self.store.get(recipe_name) if recipe_name else self.store.default()
         if recipe is None:
             if recipe_name:
-                return f"生成失败：配方「{recipe_name}」不存在。"
+                available = "、".join(_recipe_enum(self.store))
+                hint = f" 可用配方：{available}。" if available else ""
+                return f"生成失败：配方「{recipe_name}」不存在。{hint}"
             return "生成失败：还没有可用配方，请先在 Workflow Studio 静态配方页保存一套。"
 
         family = self.families.resolve_recipe(recipe)

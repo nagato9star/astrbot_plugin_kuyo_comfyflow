@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import os
+import re
 import time
 import unicodedata
 from pathlib import Path
@@ -161,6 +162,7 @@ class CharacterTagLookup:
             name: [merged[tag] for tag in tags] for name, tags in override_tags.items()
         }
         self.exact = {}
+        self._search_index: list[tuple[tuple[str, ...], dict]] = []
         for entry in self.entries:
             entry.setdefault("source", "本地角色名字库")
             names = {
@@ -168,6 +170,7 @@ class CharacterTagLookup:
                 for name in [entry["tag"], *entry.get("names", [])]
                 if isinstance(name, str)
             }
+            self._search_index.append((tuple(names), entry))
             for name in names:
                 self.exact.setdefault(name, []).append(entry)
 
@@ -179,9 +182,9 @@ class CharacterTagLookup:
                 "entries": self.base_entries,
                 "details": self.details,
             }
-            text = json.dumps(payload, ensure_ascii=False)
 
             def write():
+                text = json.dumps(payload, ensure_ascii=False)
                 self.cache_path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = self.cache_path.with_suffix(".tmp")
                 temporary.write_text(text, encoding="utf-8")
@@ -353,6 +356,8 @@ class CharacterTagLookup:
             return detail
         finally:
             self._misses[tag] = time.monotonic()
+            if len(self._misses) > 512:
+                self._misses.pop(next(iter(self._misses)))
 
     async def _get_reference(self, tag: str) -> dict | None:
         cached = self.details.get(tag)
@@ -393,14 +398,22 @@ class CharacterTagLookup:
         exact = bool(matches)
         local_partial: list[dict] = []
         if not exact:
-            local_partial = [
-                entry
-                for entry in self.entries
-                if any(
-                    key in normalize_name(name)
-                    for name in [entry["tag"], *entry.get("names", [])]
-                )
-            ]
+            search_index = getattr(self, "_search_index", None)
+            if search_index:
+                local_partial = [
+                    entry
+                    for norm_names, entry in search_index
+                    if any(key in name for name in norm_names)
+                ]
+            else:
+                local_partial = [
+                    entry
+                    for entry in self.entries
+                    if any(
+                        key in normalize_name(name)
+                        for name in [entry["tag"], *entry.get("names", [])]
+                    )
+                ]
         if not exact and self.danbooru is not None:
             cached = self._remote_names.get(key)
             if cached and time.monotonic() - cached[0] < 60:
@@ -444,7 +457,7 @@ class CharacterTagLookup:
                                 )
                             ),
                         }
-                    self._index(list(merged.values()))
+                    await asyncio.to_thread(self._index, list(merged.values()))
                     await self._persist()
                 else:
                     seen_tags = {entry["tag"] for entry in remote_matches}
@@ -481,6 +494,34 @@ class CharacterTagLookup:
         await asyncio.gather(*tasks, return_exceptions=True)
         if self._client is not None:
             await self._client.aclose()
+            self._client = None
+
+
+_OUTFIT_TAG_RE = re.compile(
+    r"(?:^|[\s_-])(?:"
+    r"dress|skirt|shirt|blouse|jacket|coat|hoodie|sweater|cardigan|vest|blazer|"
+    r"uniform|sailor|kimono|yukata|cheongsam|qipao|armor|cape|cloak|robe|apron|"
+    r"pants|shorts|jeans|leggings|tights|pantyhose|stockings|thighhighs|kneehighs|socks|"
+    r"boots|shoes|sandals|heels|loafers|slippers|sneakers|footwear|"
+    r"hat|cap|beret|hood|helmet|veil|bonnet|visor|"
+    r"necktie|bowtie|scarf|choker|collar|gloves|gauntlets|mittens|belt|suspenders|sash|"
+    r"bikini|swimsuit|lingerie|bra|panties|bodysuit|leotard|maid|garter|sleeves"
+    r")(?:$|[\s_-])",
+    re.IGNORECASE,
+)
+
+
+def _split_identity_and_outfit_tags(tags: list[str]) -> tuple[list[str], list[str]]:
+    """将固有体貌特征与默认服饰词分开，防止用户指定换装时混入原版服装。"""
+    identity: list[str] = []
+    outfit: list[str] = []
+    for tag in tags:
+        spaced = str(tag).replace("_", " ").strip()
+        if _OUTFIT_TAG_RE.search(spaced):
+            outfit.append(tag)
+        else:
+            identity.append(tag)
+    return identity, outfit
 
 
 def format_character_result(result: dict) -> str:
@@ -553,10 +594,22 @@ def format_character_result(result: dict) -> str:
                 alternatives[part] = group
         choices = {tag for group in alternatives.values() for tag in group}
         shared = [tag for tag in entry["appearance_tags"] if tag not in choices]
-        lines.append(
-            f"外观参考 tag（{entry.get('appearance_source', '本地角色库')}）: "
-            + ", ".join(shared[:32])
-        )
+        identity_tags, outfit_tags = _split_identity_and_outfit_tags(shared)
+        if identity_tags:
+            lines.append(
+                f"外观参考 tag（{entry.get('appearance_source', '本地角色库')}）: "
+                + ", ".join(identity_tags[:32])
+            )
+        else:
+            lines.append(
+                f"外观参考 tag（{entry.get('appearance_source', '本地角色库')}）: "
+                + ", ".join(shared[:32])
+            )
+        if identity_tags and outfit_tags:
+            lines.append(
+                "默认服饰参考（用户指定换装/常服/泳装等新服装时请忽略）: "
+                + ", ".join(outfit_tags[:20])
+            )
         for part, group in alternatives.items():
             label = "眼色" if part == "eyes" else "发色"
             lines.append(

@@ -525,27 +525,37 @@ def list_nodes(wf: dict) -> list[dict]:
     return rows
 
 
-def node_options_for_slot(wf: dict, slot: str, selected: str = "") -> list[str]:
-    """某个槽位的下拉选项：候选类优先，当前选中值始终保留。"""
+def node_options_for_slot(
+    wf: dict,
+    slot: str,
+    selected: str = "",
+    *,
+    nodes: list[dict[str, str]] | None = None,
+) -> list[str]:
+    """某个槽位的下拉选项：候选类优先，当前选中值始终保留（O(N) 集合去重）。"""
     hints = set(SLOT_CLASS_HINTS.get(slot) or ())
     selected_id = parse_node_option(selected)
+    rows = nodes if nodes is not None else list_nodes(wf)
     options = [""]
-    rest = []
-    for row in list_nodes(wf):
+    seen: set[str] = {""}
+    rest: list[str] = []
+    for row in rows:
         label = row["label"]
         node = wf.get(row["id"]) or {}
         matches = node_matches_slot(node, slot)
         if (hints or slot in {"resolution", "custom_size", "aspect_ratio", "megapixels"}) and not matches and row["id"] != selected_id:
             rest.append(label)
             continue
-        if label not in options:
+        if label not in seen:
+            seen.add(label)
             options.append(label)
     options.extend(rest)
+    seen.update(rest)
     # selected 可能是裸节点 id（配置存 label、调用方传 node），去重须按 label 比较
-    if selected and selected not in options and selected_id:
-        for row in list_nodes(wf):
+    if selected and selected not in seen and selected_id:
+        for row in rows:
             if row["id"] == selected_id:
-                if row["label"] not in options:
+                if row["label"] not in seen:
                     options.insert(1, row["label"])
                 break
         else:
@@ -883,13 +893,14 @@ def detect_slots(wf: dict, object_info: dict | None = None) -> dict[str, dict]:
     sampler_ids = _rank_sampler_ids(scoped)
     if graph_bound:
         sampler_ids = [sid for sid in sampler_ids if wf[sid].get("class_type") != "KSamplerSelect"]
-        independent = [sid for sid in sampler_ids if not any(sid in _upstream_ids(wf, [other]) for other in sampler_ids if sid != other)]
+        upstream_map = {sid: _upstream_ids(wf, [sid]) for sid in sampler_ids}
+        independent = [sid for sid in sampler_ids if not any(sid in upstream_map[other] for other in sampler_ids if sid != other)]
         if len(independent) > 1:
             # Multiple independent outputs have no safe single generation target.
             logger.warning("[slot_mapping] Multiple generation branches require manual mappings")
             return {}
         sampler_set = set(sampler_ids)
-        sampler_ids.sort(key=lambda sid: len(sampler_set & _upstream_ids(wf, [sid])))
+        sampler_ids.sort(key=lambda sid: len(sampler_set & upstream_map[sid]))
     if sampler_ids:
         slots["sampler"] = _slot(sampler_ids[0], wf, "sampler")
         if len(sampler_ids) > 1:
@@ -1297,14 +1308,26 @@ def parse_lora(lora: Any) -> list[dict]:
     return out
 
 
+_SNAP16_FAMILIES = ("moss", "qwen", "flux", "krea", "sd3", "anima", "chroma", "hidream", "zimage", "z-image")
+_SNAP16_CLASSES = ("flux", "sd3", "hunyuan", "moss", "qwen")
+
+
+def _prefer_snap16(family: str = "", size_class: str = "") -> bool:
+    fam = str(family or "").strip().casefold()
+    cls = str(size_class or "").strip().casefold()
+    return any(tok in fam for tok in _SNAP16_FAMILIES) or any(tok in cls for tok in _SNAP16_CLASSES)
+
+
 def resolve_size(
     width: int | None,
     height: int | None,
     size: str | None,
     presets: dict | None = None,
+    *,
+    family: str = "",
 ) -> tuple[int | None, int | None]:
-    """画幅 token → 宽高。配方可带 size_presets（如 Flux/Qwen 家族的分辨率档），
-    命中时优先用配方档位；否则沿用内置的 SDXL 档和翻转逻辑。"""
+    """画幅 token → 宽高。配方可带 size_presets（如 Flux/Qwen 家族的分辨率档）；
+    方形画布按原生像素面积（及 DiT 16 像素对齐）换算，避免 Qwen/MOSS 被硬切回 SDXL 832x1216。"""
     token = str(size or "same").strip().lower()
     if presets and token in presets:
         preset = presets.get(token)
@@ -1317,6 +1340,13 @@ def resolve_size(
                 return pw, ph
     w, h = width or 0, height or 0
     if not w or not h:
+        if "qwen" in str(family or "").casefold():
+            if token == "portrait":
+                return 1136, 1472
+            if token == "landscape":
+                return 1472, 1136
+            if token == "square":
+                return 1328, 1328
         if token == "portrait":
             return 832, 1216
         if token == "landscape":
@@ -1326,16 +1356,31 @@ def resolve_size(
         return (w or None), (h or None)
     if token in ("", "same"):
         return w, h
+    snap = 16 if _prefer_snap16(family) else 64
     if token == "portrait":
         if w == h:
-            return 832, 1216
+            if w == 1024:
+                return 832, 1216
+            # 按 832:1216 (~0.684) 保持工作流原生总像素面积并按 16/64 对齐
+            area = float(w) * float(h)
+            ratio = 832.0 / 1216.0
+            pw = min(8192, max(64, int(round(math.sqrt(area * ratio) / snap)) * snap))
+            ph = min(8192, max(64, int(round(math.sqrt(area / ratio) / snap)) * snap))
+            return pw, ph
         return min(w, h), max(w, h)
     if token == "landscape":
         if w == h:
-            return 1216, 832
+            if w == 1024:
+                return 1216, 832
+            area = float(w) * float(h)
+            ratio = 1216.0 / 832.0
+            pw = min(8192, max(64, int(round(math.sqrt(area * ratio) / snap)) * snap))
+            ph = min(8192, max(64, int(round(math.sqrt(area / ratio) / snap)) * snap))
+            return pw, ph
         return max(w, h), min(w, h)
     if token == "square":
-        side = int(round((w + h) / 2 / 64) * 64) or 1024
+        sq_snap = 16 if _prefer_snap16(family) else 64
+        side = int(round(math.sqrt(float(w) * float(h)) / sq_snap)) * sq_snap or 1024
         return side, side
     return w, h
 
@@ -1363,7 +1408,7 @@ def _ratio_from_text(raw: Any) -> float:
     return ratio
 
 
-def _fold_ratio_into_size(wf: dict, slots: dict, values: dict) -> None:
+def _fold_ratio_into_size(wf: dict, slots: dict, values: dict, *, family: str = "") -> None:
     """无专用分辨率选择器时，把 aspect_ratio/megapixels 请求换算成画布宽高。
 
     MOSS、Anima 等家族没有分辨率选择器节点，但都有画面大小槽位；
@@ -1409,8 +1454,8 @@ def _fold_ratio_into_size(wf: dict, slots: dict, values: dict) -> None:
     else:
         area = 1_048_576.0
 
-    # Flux 系画布按 16 对齐，其余按 ComfyUI 常规的 8 对齐
-    snap = 16 if "flux" in str(size_node.get("class_type") or "").casefold() else 8
+    # DiT 系（MOSS/Qwen/Flux/SD3/Anima/Krea）画布按 16 对齐，其余按 ComfyUI 常规的 8 对齐
+    snap = 16 if _prefer_snap16(family, str(size_node.get("class_type") or "")) else 8
     width = min(8192, max(64, int(round(math.sqrt(area * ratio) / snap)) * snap))
     height = min(8192, max(64, int(round(math.sqrt(area / ratio) / snap)) * snap))
     values["width"], values["height"] = width, height
@@ -1499,6 +1544,7 @@ def apply_slots(
     *,
     prefix: str | None = None,
     drop_nodes: list[str] | None = None,
+    family: str = "",
 ) -> dict:
     """按已确认的槽位写节点。None 值跳过。"""
     if values.get("prompt") is not None:
@@ -1603,7 +1649,7 @@ def apply_slots(
             except (TypeError, ValueError):
                 pass
 
-    _fold_ratio_into_size(wf, slots, values)
+    _fold_ratio_into_size(wf, slots, values, family=family)
 
     for role in ("resolution", "custom_size", "aspect_ratio", "megapixels"):
         value = values.get(role)
@@ -1713,9 +1759,26 @@ def _write_text(wf: dict, spec: dict, text: str, *, role: str) -> None:
     if mode == "append":
         existing = str(ins.get(field) or "").strip()
         if existing:
-            if text and text not in existing:
+            if not text:
+                return
+            # 词级大小写无关去重，防止 negative/quality/artist 重复叠加（如 3d, 3d, realistic）
+            existing_tokens = {
+                re.sub(r"\s+", " ", part).strip().casefold()
+                for part in existing.split(",")
+                if part.strip()
+            }
+            additions: list[str] = []
+            seen_add: set[str] = set()
+            for part in text.split(","):
+                clean = part.strip()
+                norm = re.sub(r"\s+", " ", clean).strip().casefold()
+                if not clean or norm in existing_tokens or norm in seen_add:
+                    continue
+                seen_add.add(norm)
+                additions.append(clean)
+            if additions:
                 sep = " " if existing.endswith(",") else ", "
-                ins[field] = f"{existing}{sep}{text}"
+                ins[field] = f"{existing}{sep}{', '.join(additions)}"
             return
     ins[field] = text
 
@@ -1827,12 +1890,35 @@ def _apply_steps_dual(
     sampler_ids: list[str],
     steps: int,
 ) -> None:
-    """步数只写入明确映射的采样器，共享外联整数节点只写一次。"""
+    """步数写入主采样器；若第二段采样器为独立低步数精修/加速段（非外联共享或续采），保留其原步数防过曝。"""
     written: set[str] = set()
-    ordered = list(dict.fromkeys([primary, *sampler_ids]))
-    for sid in ordered:
-        if sid:
-            _apply_steps_to_node(wf, wf.get(sid), steps, written)
+    primary_node = wf.get(primary) if primary else None
+    primary_orig_steps = (
+        (primary_node.get("inputs") or {}).get("steps")
+        if isinstance(primary_node, dict)
+        else None
+    )
+    if primary:
+        _apply_steps_to_node(wf, primary_node, steps, written)
+    for sid in dict.fromkeys(sampler_ids):
+        if not sid or sid == primary:
+            continue
+        snode = wf.get(sid)
+        if not isinstance(snode, dict):
+            continue
+        sins = snode.get("inputs") or {}
+        sec_steps = sins.get("steps")
+        # 独立低步数精修/Turbo 加速二段（如主采样 28 步、二段 4-8 步且无 start_at_step）不强行覆写
+        if (
+            isinstance(primary_orig_steps, (int, float))
+            and isinstance(sec_steps, (int, float))
+            and not isinstance(sec_steps, bool)
+            and primary_orig_steps >= 16
+            and 1 <= sec_steps <= primary_orig_steps * 0.45
+            and "start_at_step" not in sins
+        ):
+            continue
+        _apply_steps_to_node(wf, snode, steps, written)
 
 
 def _apply_loras(wf: dict, nid: str, parsed: list[dict]) -> None:
@@ -1884,10 +1970,20 @@ def _apply_loras(wf: dict, nid: str, parsed: list[dict]) -> None:
                     next_slot += 1
                 slot = f"lora_{next_slot}"
                 next_slot += 1
+            existing_strength = (
+                ins[slot].get("strength")
+                if slot in ins
+                and isinstance(ins[slot], dict)
+                and str(ins[slot].get("lora") or "").replace("/", "\\").casefold() == normalized_name
+                else None
+            )
+            raw_strength = spec.get("strength")
+            if raw_strength is None:
+                raw_strength = existing_strength if existing_strength is not None else 0.8
             ins[slot] = {
                 "on": True,
                 "lora": name,
-                "strength": normalize_lora_strength(spec.get("strength", 0.8)),
+                "strength": normalize_lora_strength(raw_strength),
             }
             used_slots.append(slot)
             if slot in unused_slots:

@@ -25,8 +25,8 @@ Most users speak in short, casual lines (e.g., "画个下雪天等车的少女",
    - **Spatial depth & props**: Layer foreground, midground subject, and background depth (`shallow depth of field`, `bokeh`, 1–3 fitting props). Avoid `simple background` / `white background` unless requested.
    - **Materiality & atmosphere**: Describe fabric folds, translucent stockings (`sheer`, `skindentation`), hair sheen, drifting petals/snow/rain.
    - **Aspect ratio**: Match `size` / `aspect_ratio` to the composition (portrait for standing/full-body figures; landscape for wide scenes or multi-character framing) when the user did not specify dimensions.
-4. **Visual review & iteration**: When the user says a generated image looks off (wrong lighting, anatomy glitch, style drift) and asks to fix it, call `comfyui_reverse_prompt(mode="reverse", read_metadata=false, focus="检查构图、光影、画风与画面瑕疵")` on the last generated image first, then decide whether to refine via `comfyui_edit` or redraw with an adjusted prompt.
-5. **Avoid recipe inertia & keep lookup lean**: `comfyui_recipe_draw` is great when a saved setup genuinely fits the user's anime vibe; switch to `comfyui_draw` when a different model family, character LoRA, or ratio is needed. Keep lookup calls lean (typically 0–1 targeted lookup for character or compatible LoRA) so chat stays responsive.
+4. **Visual review & iteration**: When the user says a generated image looks off (wrong lighting, anatomy glitch, style drift) and asks to fix it, call `comfyui_reverse_prompt(mode="critique", focus="检查构图、光影、画风与画面瑕疵")` on the last generated image first, then decide whether to refine via `comfyui_edit` or redraw with an adjusted prompt.
+5. **Avoid recipe inertia & keep latency low**: `comfyui_recipe_draw` is great when a saved setup genuinely fits the user's anime vibe; switch to `comfyui_draw` when a different model family, character LoRA, or ratio is needed. When multiple lookups are needed (e.g., character appearance + compatible LoRA), **issue them in parallel in the same turn**. For already-detailed user requests or simple quick tweaks, you can write the prompt directly and call `comfyui_draw` without an extra optimizer roundtrip.
 
 ## Choose the tool
 
@@ -46,7 +46,9 @@ Most users speak in short, casual lines (e.g., "画个下雪天等车的少女",
 Check the family's `prompt_style` and read the matching first-hop guide before writing:
 
 - `anima`: read [prompt assembly and art-direction guide](references/anima/scenario/prompt-assembly.md) (see [anima-prompting](references/anima-prompting.md) for base/aesthetic syntax and [topic index](references/anima/index.md) for deep SFW/NSFW tag libraries).
+- `illustrious` / `noobai` / `pony` / `sdxl`: read [illustrious-sdxl-prompting](references/illustrious-sdxl-prompting.md) (CLIP Danbooru tags without `@` on artists; preserve `score_9` on Pony).
 - `moss` / MOSS-Image: read [MOSS workflow and aesthetic guide](references/moss/scenario/current-workflow.md) (see [moss-image-prompting](references/moss-image-prompting.md) for Layout JSON coordinate math and [topic index](references/moss/index.md) for deep chapters).
+- `flux` / `chroma` / `hidream`: read [flux-prompting](references/flux-prompting.md) (fluent English prose, empty negative, `FluxGuidance`).
 - `krea2`: read [krea2-prompting](references/krea2-prompting.md).
 - `qwen` / Qwen-Image-2.1: read [qwen-image-2.1-prompting](references/qwen-image-2.1-prompting.md).
 

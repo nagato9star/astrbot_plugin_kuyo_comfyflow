@@ -262,6 +262,9 @@ class ComfyUIClient:
         self.lora_manager_enabled = bool(lora_manager_enabled)
         self._lora_manager_available: bool | None = None
         self._lora_manager_checked_at = 0.0
+        self._lora_manager_catalog_cache: dict[str, dict] | None = None
+        self._lora_manager_catalog_at = 0.0
+        self._lora_manager_catalog_lock = asyncio.Lock()
         # Civitai 只是最后的补全来源；按文件名缓存命中和未命中，避免每次
         # 资源清单 TTL 到期都对全部 LoRA 重复搜索。
         self._civitai_lora_cache: dict[str, tuple[float, dict | None]] = {}
@@ -304,6 +307,8 @@ class ComfyUIClient:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+        self._object_info = None
+        self._lora_manager_catalog_cache = None
 
 
     async def _request_with_retry(
@@ -403,13 +408,10 @@ class ComfyUIClient:
 
 
     def _meta_debug(self, msg: str) -> None:
-        """独立文件级日志：不依赖 astrbot logger，用于判定新代码是否真的在跑。"""
-        try:
-            p = PLUGIN_DIR / "metadata_debug.log"
-            with open(p, "a", encoding="utf-8") as f:
-                f.write(time.strftime('%m-%d %H:%M:%S') + ' ' + msg + chr(10))
-        except Exception:  # noqa: BLE001
-            pass
+        """调试日志统一走 logger.debug，不再同步写插件目录文件。"""
+        debug_fn = getattr(logger, "debug", None)
+        if callable(debug_fn):
+            debug_fn(f"[ComfyUIDirect:meta] {msg}")
 
     async def submit_prompt_detail(
         self, workflow: dict, ui_workflow: dict | None = None
@@ -444,7 +446,13 @@ class ComfyUIClient:
                 body["extra_data"] = {"extra_pnginfo": {"workflow": ui_workflow}}
                 self._meta_debug("inject_original_ui")
             else:
-                objinfo = await self._get_object_info_cached()
+                # 仅使用已就绪的内存 /object_info 注入可选 UI 快照，避免首次出图阻塞等待 10-20MB 大接口
+                objinfo = self._object_info
+                if objinfo is None:
+                    try:
+                        objinfo = await asyncio.wait_for(self._get_object_info_cached(), timeout=2.0)
+                    except (TimeoutError, Exception):
+                        objinfo = None
                 if objinfo:
                     extra_pnginfo = build_extra_pnginfo(workflow, objinfo)
                     if extra_pnginfo:
@@ -553,7 +561,10 @@ class ComfyUIClient:
 
     async def list_history(self, max_items: int = 12) -> list[dict]:
         """最近执行记录，用于 WebUI 从 ComfyUI 导入工作流。"""
-        history = await self._get("/history")
+        limit = max(1, int(max_items or 12))
+        history = await self._get("/history", params={"max_items": limit})
+        if history is None:
+            history = await self._get("/history")
         if not isinstance(history, dict):
             return []
         rows: list[dict] = []
@@ -886,49 +897,76 @@ class ComfyUIClient:
         self._lora_manager_available = available
         self._lora_manager_checked_at = time.monotonic()
 
-    async def get_lora_manager_catalog(self) -> dict[str, dict]:
-        """Fetch the LoRA Manager listing and index it by path/name.
-
-        The endpoint is optional; a missing LoRA Manager is treated as a normal
-        condition so the existing safetensors/Civitai fallbacks keep working.
-        """
+    async def get_lora_manager_catalog(self, *, force_refresh: bool = False) -> dict[str, dict]:
+        """Fetch the LoRA Manager listing with TTL cache + singleflight lock + concurrent paging."""
         if not self._lora_manager_probe_allowed():
             return {}
-        items: list[dict] = []
-        page = 1
-        total_pages = 1
-        while page <= total_pages and page <= 100:
-            resp = await self._request_with_retry(
-                "GET",
-                "/api/lm/loras/list",
-                params={"page": page, "page_size": 100, "sort_by": "name"},
-                attempts=1,
-                log_errors=False,
-            )
-            if resp is None:
-                self._set_lora_manager_available(False)
+        ttl = max(30, int(self.cache_ttl or 600))
+        if (
+            not force_refresh
+            and self._lora_manager_catalog_cache is not None
+            and (time.monotonic() - self._lora_manager_catalog_at) < ttl
+        ):
+            return self._lora_manager_catalog_cache
+
+        async with self._lora_manager_catalog_lock:
+            if (
+                not force_refresh
+                and self._lora_manager_catalog_cache is not None
+                and (time.monotonic() - self._lora_manager_catalog_at) < ttl
+            ):
+                return self._lora_manager_catalog_cache
+            if not self._lora_manager_probe_allowed():
                 return {}
-            try:
-                data = resp.json()
-            except ValueError:
-                self._set_lora_manager_available(False)
-                return {}
-            if isinstance(data, dict):
-                page_items = data.get("items") or data.get("models") or []
-                items.extend(x for x in page_items if isinstance(x, dict))
+
+            async def _fetch_page(page_num: int) -> tuple[list[dict] | None, int]:
+                resp = await self._request_with_retry(
+                    "GET",
+                    "/api/lm/loras/list",
+                    params={"page": page_num, "page_size": 100, "sort_by": "name"},
+                    attempts=1,
+                    log_errors=False,
+                )
+                if resp is None:
+                    return None, 1
                 try:
-                    total_pages = max(1, int(data.get("total_pages") or 1))
-                except (TypeError, ValueError):
-                    total_pages = 1
-            elif isinstance(data, list):
-                items.extend(x for x in data if isinstance(x, dict))
-                total_pages = 1
-            else:
+                    data = resp.json()
+                except ValueError:
+                    return None, 1
+                if isinstance(data, dict):
+                    page_items = [x for x in (data.get("items") or data.get("models") or []) if isinstance(x, dict)]
+                    try:
+                        tp = max(1, min(100, int(data.get("total_pages") or 1)))
+                    except (TypeError, ValueError):
+                        tp = 1
+                    return page_items, tp
+                if isinstance(data, list):
+                    return [x for x in data if isinstance(x, dict)], 1
+                return None, 1
+
+            first_items, total_pages = await _fetch_page(1)
+            if first_items is None:
                 self._set_lora_manager_available(False)
                 return {}
-            page += 1
-        self._set_lora_manager_available(True)
-        return self._index_lora_manager_items(items)
+            items: list[dict] = list(first_items)
+            if total_pages > 1:
+                sem = asyncio.Semaphore(4)
+
+                async def _bounded(p: int) -> list[dict] | None:
+                    async with sem:
+                        page_items, _ = await _fetch_page(p)
+                        return page_items
+
+                rest = await asyncio.gather(*(_bounded(p) for p in range(2, total_pages + 1)))
+                for page_items in rest:
+                    if page_items:
+                        items.extend(page_items)
+
+            self._set_lora_manager_available(True)
+            indexed = self._index_lora_manager_items(items)
+            self._lora_manager_catalog_cache = indexed
+            self._lora_manager_catalog_at = time.monotonic()
+            return indexed
 
     async def _fetch_lora_manager_metadata_by_path(self, file_path: str) -> dict | None:
         resp = await self._request_with_retry(
@@ -1221,6 +1259,9 @@ class ComfyUIClient:
                         self._civitai_lora_cache[cache_key] = (
                             time.monotonic(), selected
                         )
+                        if len(self._civitai_lora_cache) > 512:
+                            for old_key in list(self._civitai_lora_cache)[:-512]:
+                                self._civitai_lora_cache.pop(old_key, None)
                     except Exception as e:
                         logger.warning(f"[ComfyUIDirect] civitai 回退查询 {name} 失败: {e}")
 
@@ -1550,7 +1591,9 @@ class ComfyUIClient:
     def start_events(self):
         if not getattr(self, "events_enabled", False) or getattr(self, "_closed", False):
             return None
-        if self._events is None:
+        if self._events is None or (
+            getattr(self._events, "task", None) is not None and self._events.task.done()
+        ):
             from .events import ExecutionEvents
             self._events = ExecutionEvents(self.base_url, self.request_timeout)
         return self._events
@@ -1576,7 +1619,7 @@ class ComfyUIClient:
                     if events is None:
                         entry = await asyncio.wait_for(self.get_history_entry(prompt_id), request_budget)
                     else:
-                        # 限制整轮查询（含 HTTP 重试），避免旧请求耗尽任务等待窗口。
+                        # 限制整轮查询（含 HTTP 重试），并允许 WS execution_error 立即打断卡住的 HTTP 请求。
                         request = asyncio.create_task(asyncio.wait_for(self.get_history_entry(prompt_id), request_budget))
                         signal = asyncio.create_task(events.wait(prompt_id, remaining))
                         try:
@@ -1601,7 +1644,13 @@ class ComfyUIClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                interval = min(0.2 if request_timed_out or state.get("event") == "execution_success" else 2.0, remaining)
+                if request_timed_out or state.get("event") == "execution_success":
+                    interval = min(0.2, remaining)
+                elif events is not None and getattr(events, "connected", False):
+                    # WebSocket 已连接：长保底间隔等待实时终态推送，彻底消除每 2s 无效 HTTP 轮询
+                    interval = min(15.0, remaining)
+                else:
+                    interval = min(2.0, remaining)
                 if events is not None:
                     await events.wait(prompt_id, interval)
                 else:
@@ -1787,7 +1836,21 @@ class ComfyUIClient:
         missing = [name for name in names if not (resources.get("lora_meta") or {}).get(name)
                    or (require_trusted and "trusted_trigger_words" not in resources["lora_meta"][name])]
         if missing:
-            metadata = await self._fetch_lora_trigger_words(missing, allow_online=allow_online)
+            # 复用已就绪的内存目录快照，不阻塞等待后台 _enrich_catalog()；若单个 LoRA 仍需目录则由 get_lora_manager_catalog 的 singleflight 锁去重
+            lm_catalog = (
+                self._lora_manager_catalog_cache
+                if (
+                    self.lora_manager_enabled
+                    and self._lora_manager_catalog_cache is not None
+                    and (time.monotonic() - self._lora_manager_catalog_at) < max(30, int(self.cache_ttl or 600))
+                )
+                else None
+            )
+            metadata = await self._fetch_lora_trigger_words(
+                missing,
+                allow_online=allow_online,
+                lora_manager_catalog=lm_catalog,
+            )
             available = resources.setdefault("lora_meta", {})
             for name, info in metadata.items():
                 available[name] = {**available.get(name, {}), **info}

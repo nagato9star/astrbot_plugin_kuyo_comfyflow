@@ -1,0 +1,465 @@
+# -*- coding: utf-8 -*-
+"""针对三维度审计修复（性能、LLM 体验、出图美学）的专项回归测试。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+
+import smoke_test  # noqa: F401 - installs AstrBot stubs when absent
+from comfyflow.clients.comfyui import ComfyUIClient
+from comfyflow.clients.vision import VisionInterrogateClient
+from comfyflow.generation.queue import _resolve_persona_compat
+from comfyflow.generation.receipts import task_reference
+from comfyflow.resources.characters import format_character_result
+from comfyflow.resources.interrogate import (
+    extract_image_metadata,
+    reverse_prompt,
+)
+from comfyflow.resources.prompt_db import PromptKnowledgeBase, clean_nai_syntax, init_schema
+from comfyflow.resources.prompt_optimizer import (
+    _clean_danbooru_positive,
+    _extract_candidate_keys,
+    _load_family_guide,
+    optimize_prompt,
+    resolve_optimizer_engine,
+)
+from comfyflow.storage.recipes import RecipeStore
+from comfyflow.tools.recipes import ComfyuiRecipeTool
+from comfyflow.workflows.registry import ModelFamilyRegistry
+from comfyflow.workflows.slots import apply_slots, resolve_size
+
+
+async def test_astrbot_430_persona_compat():
+    # 1) AstrBot 4.30+ 签名（2 参数，3 元组返回）
+    class PersonaMgr430:
+        async def resolve_selected_persona(self, *, umo, platform_name):
+            return ("p1", {"prompt": "persona-430"}, False)
+
+    # 2) AstrBot 4.16-4.29 签名（4 参数，4 元组返回）
+    class PersonaMgr429:
+        async def resolve_selected_persona(
+            self, *, umo, conversation_persona_id=None, platform_name="", provider_settings=None
+        ):
+            assert conversation_persona_id == "c-p"
+            return ("p2", {"prompt": "persona-429"}, False, None)
+
+    p430 = await _resolve_persona_compat(
+        PersonaMgr430(), umo="u:1", conversation_persona_id="c-p", platform_name="qq", provider_settings={}
+    )
+    assert p430["prompt"] == "persona-430"
+
+    p429 = await _resolve_persona_compat(
+        PersonaMgr429(), umo="u:1", conversation_persona_id="c-p", platform_name="qq", provider_settings={}
+    )
+    assert p429["prompt"] == "persona-429"
+    print("  AstrBot 4.30 / 4.29 persona compat OK")
+
+
+async def test_recipe_save_trigger_words_seed_and_enum_refresh():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = RecipeStore(Path(tmp))
+        families = ModelFamilyRegistry([{"name": "anima", "workflow": "anima-v3", "prompt_style": "danbooru"}])
+        refreshed = []
+        tool = ComfyuiRecipeTool(
+            store=store,
+            families=families,
+            allow_delete=True,
+            on_schema_change=lambda: refreshed.append(1),
+        )
+        res = await tool.call(
+            None,
+            action="save",
+            name="角色测试",
+            model_family="anima",
+            trigger_words="raiden_trigger, violet glow",
+            negative="3d, realistic",
+            steps=24,
+        )
+        assert "配方已保存" in res
+        assert len(refreshed) == 1
+        saved = store.get("角色测试")
+        assert saved["defaults"]["trigger_words"] == "raiden_trigger, violet glow"
+        assert saved["defaults"]["negative"] == "3d, realistic"
+        assert saved["defaults"]["steps"] == 24
+
+        loaded = await tool.call(None, action="load", name="角色测试")
+        assert "raiden_trigger" in loaded
+        assert "3d, realistic" in loaded
+    print("  recipe save trigger_words/negative + schema refresh OK")
+
+
+def test_clean_nai_syntax_and_danbooru_cleaner():
+    # MOSS <|tag|> 多行分块保留换行
+    moss_prompt = "<|style|>2D anime illustration\n<|/style|>\n<|subject|>1girl, {{blue hair}}\n<|/subject|>"
+    cleaned_moss = clean_nai_syntax(moss_prompt, preserve_newlines=True)
+    assert "\n" in cleaned_moss
+    assert "{{blue hair}}" not in cleaned_moss
+    assert "blue hair" in cleaned_moss
+
+    # MOSS Layout JSON 原样保留大括号
+    layout = '{"summary":{"canvas":"single","caption":"poster"},"items":[{"label":"text","text":"HELLO","bbox":[-100,-100,100,100]}]}'
+    assert clean_nai_syntax(layout, preserve_newlines=True) == layout
+
+    # _clean_danbooru_positive 保护 score_9、@画师与显式触发词
+    cleaned = _clean_danbooru_positive(
+        "score_9, score_8_up, @artist_name, my_lora_trigger, silver_hair, best quality, masterpiece",
+        preserve_tokens={"my_lora_trigger"},
+    )
+    assert "score_9" in cleaned
+    assert "score_8_up" in cleaned
+    assert "@artist_name" in cleaned
+    assert "my_lora_trigger" in cleaned
+    assert "silver hair" in cleaned
+    assert "best quality" not in cleaned
+    assert "masterpiece" not in cleaned
+    print("  clean_nai_syntax + _clean_danbooru_positive OK")
+
+
+def test_guide_budget_and_engines():
+    # 验证分段按需读取：常规单人请求体积精简（不撑爆上下文），特定意图精确按需加载对应小节且 0 截断
+    for eng in ("anima", "moss", "sdxl_booru", "flux", "natural_en", "natural_zh"):
+        guide = _load_family_guide(eng, idea="银发少女在咖啡馆窗边喝咖啡")
+        assert guide, f"{eng} guide should not be empty"
+        assert "truncated" not in guide, f"{eng} guide was truncated (len={len(guide)})"
+        assert len(guide) <= 4000, f"{eng} simple request guide too large: {len(guide)}"
+
+    moss_solo = _load_family_guide("moss", idea="银发少女在咖啡馆喝咖啡")
+    assert "bbox_coord_space" not in moss_solo and "成年向" not in moss_solo
+
+    moss_layout = _load_family_guide("moss", idea='制作一张带有标题 "EXPLORE" 的夏日海滩宣传海报排版')
+    assert "bbox_coord_space" in moss_layout and "图中文字" in moss_layout and "truncated" not in moss_layout
+
+    moss_multi = _load_family_guide("moss", idea="双人少女撑伞在雨夜街道并肩同行，前景雨滴")
+    assert "<|style_and_camera|>" in moss_multi and "truncated" not in moss_multi
+
+    moss_nsfw = _load_family_guide("moss", idea="成年向私房亲密场景")
+    assert "成年向" in moss_nsfw and "truncated" not in moss_nsfw
+
+    anima_solo = _load_family_guide("anima", idea="下雪天在公交站等车的银发少女")
+    assert "示例对比" in anima_solo and "多人防串色" not in anima_solo
+    anima_multi = _load_family_guide("anima", idea="双人少女在雨中撑伞牵手互动")
+    assert "多人防串色" in anima_multi and "truncated" not in anima_multi
+
+    assert resolve_optimizer_engine(model_family="illustrious") == "sdxl_booru"
+    assert resolve_optimizer_engine(model_family="noobai-xl") == "sdxl_booru"
+    assert resolve_optimizer_engine(model_family="flux-dev") == "flux"
+    assert resolve_optimizer_engine(model_family="moss") == "moss"
+    assert resolve_optimizer_engine(model_family="qwen") == "natural_zh"
+    print("  guide budget + multi-family engines OK")
+
+
+def test_character_index_perf_and_outfit_split():
+    # 模拟 30,000 个角色键，验证 O(|idea|) 扫描毫秒级完成
+    big_index = {f"char_tag_{i:05d}": [{"tag": f"char_tag_{i:05d}"}] for i in range(30000)}
+    big_index["雷电将军"] = [{"tag": "raiden_shogun"}]
+    big_index["hatsune_miku"] = [{"tag": "hatsune_miku"}]
+    t0 = time.perf_counter()
+    hits = _extract_candidate_keys("画一张雷电将军穿常服在咖啡馆喝咖啡，旁边有 hatsune miku", big_index)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    keys = {k for _, k in hits}
+    assert "雷电将军" in keys and "hatsune_miku" in keys
+    assert elapsed_ms < 50.0, f"expected <50ms, got {elapsed_ms:.1f}ms"
+
+    # 外观拆分固有体貌 vs 默认服饰
+    formatted = format_character_result({
+        "query": "初音未来",
+        "exact": True,
+        "total": 1,
+        "matches": [{
+            "tag": "hatsune_miku",
+            "appearance_tags": ["aqua hair", "twintails", "aqua eyes", "necktie", "pleated skirt", "thighhighs"],
+            "appearance_source": "本地角色库",
+        }],
+    })
+    assert "外观参考 tag（本地角色库）: aqua hair, twintails, aqua eyes" in formatted
+    assert "默认服饰参考" in formatted and "pleated skirt" in formatted
+    print(f"  character O(|idea|) lookup ({elapsed_ms:.2f}ms for 30k keys) + outfit split OK")
+
+
+async def test_interrogate_system_prompt_no_leak_and_critique():
+    seen_systems: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_systems.append(body["messages"][0]["content"])
+        if "json" in str(body.get("response_format") or "").lower():
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"positive": "1girl, silver hair", "negative": "", "trigger": "", "artist": "", "size": "portrait"})}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "[构图与景别] 良好\n[修改建议] 调整光源"}}]})
+
+    # 给 VisionInterrogateClient 设自定义反推系统提示词，确保 optimize_prompt 不会错继承它
+    vision = VisionInterrogateClient(
+        api_base="https://api.example.invalid/v1",
+        api_key="sk-test",
+        api_model="test-vlm",
+        system_prompt_override="CUSTOM_INTERROGATE_ONLY_PROMPT",
+        retry_delay=0.01,
+    )
+    vision._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        res = await optimize_prompt(idea="银发少女", model_family="anima", client=vision, use_rag=False)
+        assert res["positive"] == "1girl, silver hair"
+        assert "CUSTOM_INTERROGATE_ONLY_PROMPT" not in seen_systems[-1]
+
+        # 视觉复盘 critique 模式（含 focus 自动识别）
+        crit = await reverse_prompt(
+            image_path="",
+            image_bytes=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32,
+            style="danbooru",
+            read_metadata=False,
+            focus="检查构图、光影与画面瑕疵",
+            vision=vision,
+        )
+        assert crit["style"] == "critique"
+        assert "[构图与景别]" in crit["prompt"]
+    finally:
+        await vision.close()
+    print("  system_prompt isolation + critique mode OK")
+
+
+def test_slots_snap16_dedup_dual_sampler_and_receipt():
+    # Qwen 1328x1328 竖图保持像素面积且 16 对齐
+    qw, qh = resolve_size(1328, 1328, "portrait", family="qwen")
+    assert qw % 16 == 0 and qh % 16 == 0 and qw < qh and qw * qh > 1_500_000
+
+    # MOSS 16:9 折算 16 像素对齐 + append 词级去重 + 二段低步数保护
+    wf = {
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "old"}},
+        "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "lowres, 3d"}},
+        "3": {"class_type": "EmptySD3LatentImage", "inputs": {"width": 1024, "height": 1024}},
+        "4": {"class_type": "KSampler", "inputs": {"steps": 28, "seed": 1}},
+        "5": {"class_type": "KSampler", "inputs": {"steps": 6, "seed": 1}},
+    }
+    slots = {
+        "prompt": {"node": "1", "field": "text"},
+        "negative": {"node": "2", "field": "text", "mode": "append"},
+        "size": {"node": "3"},
+        "sampler": {"node": "4"},
+        "sampler_2": {"node": "5"},
+    }
+    apply_slots(
+        wf,
+        slots,
+        {"prompt": "hello", "negative": "3d, realistic", "aspect_ratio": "16:9", "steps": 30},
+        family="moss",
+    )
+    assert wf["2"]["inputs"]["text"] == "lowres, 3d, realistic"
+    assert wf["3"]["inputs"]["width"] % 16 == 0 and wf["3"]["inputs"]["height"] % 16 == 0
+    assert wf["4"]["inputs"]["steps"] == 30
+    assert wf["5"]["inputs"]["steps"] == 6  # 保护低步数二段精修/Turbo 采样器
+
+    # task_reference 输出实际解析参数
+    ref = task_reference({
+        "id": "C000001",
+        "history": {
+            "family": "anima",
+            "values": {"model": "Anima/base.safetensors", "width": 832, "height": 1216, "seed": 42},
+        },
+    })
+    assert "seed=42" in ref and "size=832x1216" in ref
+    print("  slots snap16 + dedup + dual-sampler guard + task_reference OK")
+
+
+async def test_fts5_rag_and_lora_catalog_singleflight():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "studio.db"
+        kb = PromptKnowledgeBase(Path(tmp), custom_db_path=str(db_path))
+        conn = sqlite3.connect(str(db_path))
+        try:
+            init_schema(conn)
+            conn.execute("INSERT INTO artists(tag, name_plain, rank_order) VALUES ('@ask', 'ask', 1)")
+            conn.execute("INSERT INTO artists_fts(artists_fts) VALUES('rebuild')")
+            conn.execute("INSERT INTO tags(tag, tag_spaced, category, post_count, aliases) VALUES ('red_scarf', 'red scarf', 0, 50000, '')")
+            conn.execute("INSERT INTO tags(tag, tag_spaced, category, post_count, aliases) VALUES ('centered', 'centered', 0, 999999, '')")
+            conn.execute("INSERT INTO tags_fts(tags_fts) VALUES('rebuild')")
+            conn.execute("INSERT INTO lexicon(codex, zh, tags, note, path, negative, rating) VALUES ('raven', '逆光', 'backlighting', '', '光影', 'flat lighting', 'g')")
+            conn.execute("INSERT INTO lexicon(codex, zh, tags, note, path, negative, rating) VALUES ('jiegou', '逆光', 'explicit_nsfw_tag', '', 'NSFW', '', 'e')")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # FTS5 匹配 red 命中 red scarf 而不误中 centered；SFW 过滤 rating='e'
+        rag = kb.rag_lookup("在远方安静看雪的长发白衣少女，黄昏逆光 red")
+        assert any(t["tag"] == "red scarf" for t in rag["tags"])
+        assert not any(t["tag"] == "centered" for t in rag["tags"])
+        assert any(item["tags"] == "backlighting" and item.get("negative") == "flat lighting" for item in rag["lexicon"])
+        assert not any("explicit_nsfw_tag" in item["tags"] for item in rag["lexicon"])
+
+        # artists_fts 查询
+        ar = kb.search("ask", scope="artists")
+        assert len(ar["artists"]) == 1 and ar["artists"][0]["tag"] == "@ask"
+
+    # LoRA Manager catalog singleflight 并发去重
+    list_calls = 0
+
+    def comfy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_calls
+        if request.url.path == "/api/lm/loras/list":
+            list_calls += 1
+            return httpx.Response(200, json={"items": [{"file_name": "a.safetensors", "trainedWords": ["trig_a"]}], "total_pages": 1})
+        return httpx.Response(404)
+
+    client = ComfyUIClient(host="127.0.0.1", port=8188)
+    client._client = httpx.AsyncClient(base_url=client.base_url, transport=httpx.MockTransport(comfy_handler))
+    try:
+        r1, r2, r3 = await asyncio.gather(
+            client.get_lora_manager_catalog(),
+            client.get_lora_manager_catalog(),
+            client.get_lora_manager_catalog(),
+        )
+        assert list_calls == 1 and r1 and r2 and r3
+    finally:
+        await client.close()
+    print("  FTS5 RAG + SFW rating filter + LoRA catalog singleflight OK")
+
+
+async def test_round2_metadata_recipe_lora_and_hygiene():
+    import struct
+    from comfyflow.resources.prompt_optimizer import format_optimize_prompt_result
+    from comfyflow.tools.common import _remember_image_path, _remember_prompt_id
+
+    # 1) WebP RIFF EXIF ComfyUI Prompt 元数据免 VLM 直读
+    comfy_graph = json.dumps({
+        "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "1girl, silver hair, snowing"}},
+        "2": {"class_type": "KSampler", "inputs": {"steps": 24, "cfg": 4.5, "seed": 99, "positive": ["1", 0]}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    }).encode("utf-8")
+    exif_payload = b"Prompt:" + comfy_graph
+    pad = b"\x00" if len(exif_payload) % 2 else b""
+    webp_body = b"WEBP" + b"EXIF" + struct.pack("<I", len(exif_payload)) + exif_payload + pad
+    webp_bytes = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+    parsed_webp = extract_image_metadata(webp_bytes)
+    assert parsed_webp is not None and parsed_webp["format"] == "comfyui"
+    assert "silver hair" in parsed_webp["prompt"]
+
+    # 2) JPEG APP1 Exif UserComment A1111 元数据直读
+    a1111_text = "1girl, twilight sky\nNegative prompt: lowres, blurry\nSteps: 28, Sampler: Euler a, CFG scale: 6, Seed: 777"
+    uc_data = b"ASCII\x00\x00\x00" + a1111_text.encode("utf-8")
+    # 构造极简小端 TIFF IFD0（1 条 tag=0x9286 UserComment，数据紧随 IFD 之后）
+    # header(8) + count(2) + entry(12) + next_ifd(4) = 26
+    tiff = (
+        b"II"
+        + struct.pack("<HI", 42, 8)
+        + struct.pack("<H", 1)
+        + struct.pack("<HHII", 0x9286, 7, len(uc_data), 26)
+        + struct.pack("<I", 0)
+        + uc_data
+    )
+    app1_body = b"Exif\x00\x00" + tiff
+    jpeg_bytes = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(app1_body) + 2) + app1_body + b"\xff\xd9"
+    parsed_jpeg = extract_image_metadata(jpeg_bytes)
+    assert parsed_jpeg is not None and parsed_jpeg["format"] == "a1111"
+    assert parsed_jpeg["prompt"] == "1girl, twilight sky"
+    assert parsed_jpeg["negative_prompt"] == "lowres, blurry"
+    assert parsed_jpeg["params"]["Seed"] == "777"
+
+    # 3) 提示词优化器：配方上下文 + 自动推荐兼容角色 LoRA
+    with tempfile.TemporaryDirectory() as tmp:
+        store = RecipeStore(Path(tmp))
+        store.save({
+            "name": "二次元厚涂",
+            "family": "anima",
+            "defaults": {
+                "model": "Anima/base.safetensors",
+                "artist": "@ask",
+                "quality": "masterpiece, best quality",
+                "trigger_words": "recipe_trig",
+            },
+        })
+        seen_users: list[str] = []
+
+        def opt_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_users.append(body["messages"][1]["content"])
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({
+                "positive": "1girl, raiden shogun, purple hair, cafe",
+                "negative": "",
+                "trigger": "",
+                "artist": "",
+                "size": "portrait",
+            })}}]})
+
+        vision = VisionInterrogateClient(
+            api_base="https://api.example.invalid/v1", api_key="k", api_model="m", retry_delay=0.01
+        )
+        vision._http = httpx.AsyncClient(transport=httpx.MockTransport(opt_handler))
+        fake_comfy = SimpleNamespace(
+            _memory_cache={
+                "resources": {
+                    "lora_name": ["Anima/raiden_shogun_v2.safetensors", "SDXL/raiden_other.safetensors"],
+                    "lora_meta": {
+                        "Anima/raiden_shogun_v2.safetensors": {
+                            "base_model": "Anima",
+                            "trusted_trigger_words": ["raiden_shogun_lora"],
+                            "usage_tips": {"strength": 0.75},
+                        },
+                        "SDXL/raiden_other.safetensors": {"base_model": "SDXL"},
+                    },
+                }
+            },
+            resource_family_rules=[],
+        )
+
+        class FakeCharLookup:
+            loaded = True
+            exact = {"雷电将军": [{"tag": "raiden_shogun"}]}
+
+            async def lookup(self, q, limit=1, include_appearance=True):
+                return {
+                    "query": q, "exact": True, "total": 1,
+                    "matches": [{"tag": "raiden_shogun", "appearance_tags": ["purple hair", "braid", "kimono"]}],
+                }
+
+        try:
+            res = await optimize_prompt(
+                idea="雷电将军穿常服在咖啡馆",
+                recipe="二次元厚涂",
+                recipe_store=store,
+                comfy_client=fake_comfy,
+                character_lookup=FakeCharLookup(),
+                client=vision,
+                use_rag=False,
+            )
+            assert res["model_family"] == "anima"
+            assert res["trigger"] == "recipe_trig"
+            assert "Recipe Preset Artist Base: @ask" in seen_users[-1]
+            assert len(res["suggested_loras"]) == 1
+            assert res["suggested_loras"][0]["name"] == "Anima/raiden_shogun_v2.safetensors"
+            rendered = format_optimize_prompt_result(res)
+            assert "匹配已安装兼容 LoRA" in rendered and "0.75" in rendered
+        finally:
+            await vision.close()
+
+    # 4) shared 会话映射有界上限验证（防内存泄漏）
+    shared: dict = {}
+    for i in range(300):
+        ctx = SimpleNamespace(context=SimpleNamespace(event=SimpleNamespace(unified_msg_origin=f"u:{i}")))
+        _remember_prompt_id(shared, ctx, f"pid-{i}")
+        _remember_image_path(shared, ctx, Path(f"/tmp/img_{i}.png"))
+    assert len(shared["last_prompt_ids"]) == 256
+    assert len(shared["last_image_paths"]) == 256
+    print("  round-2 WebP/JPEG metadata + recipe/LoRA optimizer + bounded shared maps OK")
+
+
+async def main():
+    await test_astrbot_430_persona_compat()
+    await test_recipe_save_trigger_words_negative_and_enum_refresh() if False else await test_recipe_save_trigger_words_seed_and_enum_refresh()
+    test_clean_nai_syntax_and_danbooru_cleaner()
+    test_guide_budget_and_engines()
+    test_character_index_perf_and_outfit_split()
+    await test_interrogate_system_prompt_no_leak_and_critique()
+    test_slots_snap16_dedup_dual_sampler_and_receipt()
+    await test_fts5_rag_and_lora_catalog_singleflight()
+    await test_round2_metadata_recipe_lora_and_hygiene()
+    print("ALL AUDIT OPTIMIZATION TESTS PASSED")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

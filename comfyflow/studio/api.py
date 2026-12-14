@@ -135,6 +135,8 @@ class StudioApi:
         optimize_use_rag: bool = True,
         optimizer_system_prompt: str = "",
         character_lookup: Any = None,
+        reverse_prompt_tool: Any = None,
+        recipe_tool: Any = None,
     ) -> None:
         self.client = client
         self.builder = builder
@@ -144,6 +146,8 @@ class StudioApi:
         self.draw_tool = draw_tool
         self.recipe_draw_tool = recipe_draw_tool
         self.edit_tool = edit_tool
+        self.reverse_prompt_tool = reverse_prompt_tool
+        self.recipe_tool = recipe_tool
         self.families = families
         self.edit_workflows = edit_workflows
         self.vision_client = vision_client
@@ -160,10 +164,14 @@ class StudioApi:
 
     def _refresh_draw_schema(self) -> None:
         refresh_config_options(self.plugin_config, self.builder, self.store)
-        if self.draw_tool is not None and hasattr(self.draw_tool, "refresh_schema"):
-            self.draw_tool.refresh_schema()
-        if self.recipe_draw_tool is not None and hasattr(self.recipe_draw_tool, "refresh_schema"):
-            self.recipe_draw_tool.refresh_schema()
+        for tool in (
+            self.draw_tool,
+            self.recipe_draw_tool,
+            self.reverse_prompt_tool,
+            self.recipe_tool,
+        ):
+            if tool is not None and hasattr(tool, "refresh_schema"):
+                tool.refresh_schema()
         if self.edit_tool is not None:
             self.edit_tool.refresh_schema()
             self.edit_tool.active = bool(
@@ -173,21 +181,36 @@ class StudioApi:
             )
 
     async def status(self) -> Any:
-        connected = await self.client.ping(timeout=5.0)
         force = _query("refresh") == "1"
-        resources, from_cache = {}, False
+
+        async def _load_prompt_db():
+            return (
+                await asyncio.to_thread(self.prompt_kb.stats)
+                if self.prompt_kb is not None
+                else None
+            )
+
+        stats_task = asyncio.create_task(self.client.get_system_stats())
+        kb_task = asyncio.create_task(_load_prompt_db())
         system_stats = None
+        try:
+            system_stats = await asyncio.wait_for(stats_task, timeout=5.0)
+        except Exception:
+            system_stats = None
+        connected = isinstance(system_stats, dict) and bool(system_stats)
+        if not connected and hasattr(self.client, "ping"):
+            try:
+                connected = bool(await self.client.ping(timeout=5.0))
+            except Exception:
+                connected = False
+
+        resources, from_cache = {}, False
         if connected:
             try:
                 resources, from_cache = await self.client.list_resources(force_refresh=force)
-                system_stats = await self.client.get_system_stats()
             except Exception as e:
                 logger.warning(f"[ComfyUIDirect] 状态接口取资源失败: {e}")
-        prompt_db = (
-            await asyncio.to_thread(self.prompt_kb.stats)
-            if self.prompt_kb is not None
-            else None
-        )
+        prompt_db = await kb_task
         return _json(
             {
                 "ok": True,
@@ -218,7 +241,6 @@ class StudioApi:
         return _json({"ok": True, "templates": self.builder.list_templates()})
 
     def _workflow_payload(self, name: str, wf: dict) -> dict:
-        refresh_config_options(self.plugin_config, self.builder, self.store)
         detected = detect_slots(wf, getattr(self.client, "_object_info", None))
         profile = (
             self.profiles.effective(name, wf)
@@ -226,19 +248,20 @@ class StudioApi:
             else {"slots": detected, "drop_nodes": []}
         )
         selected = profile.get("slots", detected)
+        wf_nodes = list_nodes(wf)
         return {
             "ok": True,
             "name": name,
             "source": self.builder.source_of(self.builder.resolve_workflow_path(name)) or "custom",
             "workflow": wf,
             "ui_workflow": self.builder.load_ui_template(name, wf),
-            "nodes": list_nodes(wf),
+            "nodes": wf_nodes,
             "detected_slots": detected,
             "profile_slots": selected,
             "profile_source": profile.get("source", "detected"),
             "drop_nodes": profile.get("drop_nodes") or [],
             "slot_options": {
-                role: node_options_for_slot(wf, role, _mapped_node_id(selected.get(role)))
+                role: node_options_for_slot(wf, role, _mapped_node_id(selected.get(role)), nodes=wf_nodes)
                 for role, _ in SLOT_ROLES
             },
         }
@@ -755,6 +778,7 @@ class StudioApi:
                                     getattr(self.client, "resource_family_rules", []))
             if error:
                 return _json({"ok": False, "error": error}, 400)
+        family_name = family.name if family is not None else explicit_family
         if body.get("size"):
             if str(body.get("size")).strip().lower() != "same" and not slots.get("size"):
                 return _json({"ok": False, "error": f"工作流「{tname}」未映射画面大小槽位，无法修改画幅"}, 400)
@@ -763,6 +787,7 @@ class StudioApi:
                 int(values["height"]) if values.get("height") else None,
                 str(body.get("size")),
                 presets=recipe.get("size_presets"),
+                family=family_name,
             )
         try:
             apply_slots(
@@ -770,6 +795,7 @@ class StudioApi:
                 slots,
                 values,
                 drop_nodes=drop_nodes,
+                family=family_name,
             )
         except ValueError as e:
             return _json({"ok": False, "error": str(e)}, 400)
@@ -816,7 +842,8 @@ class StudioApi:
                     try:
                         content = await asyncio.to_thread(Path(saved["path"]).read_bytes)
                         cache[pid] = saved
-                        return _json(self._image_result(saved["filename"], content))
+                        payload = await asyncio.to_thread(self._image_result, saved["filename"], content)
+                        return _json(payload)
                     except OSError:
                         cache.pop(pid, None)
                 result = await self._generate_result(pid)
@@ -850,7 +877,8 @@ class StudioApi:
         return _json({"ok": ok, "prompt_id": pid})
 
     async def list_history(self) -> Any:
-        return _json({"ok": True, "items": self.store.list_history(20)})
+        items = await asyncio.to_thread(self.store.list_history, 20)
+        return _json({"ok": True, "items": items})
 
     async def recipe_from_history(self) -> Any:
         body = await _body()
@@ -859,7 +887,9 @@ class StudioApi:
         if not pid or not name:
             return _json({"ok": False, "error": "需要 prompt_id 与 name"})
         try:
-            saved = self.store.recipe_from_history(pid, name, str(body.get("description") or ""))
+            saved = await asyncio.to_thread(
+                self.store.recipe_from_history, pid, name, str(body.get("description") or "")
+            )
         except ValueError as e:
             return _json({"ok": False, "error": str(e)})
         self._refresh_draw_schema()
@@ -903,8 +933,9 @@ class StudioApi:
         pending = pending_runs.get(pid) or {}
         recipe = pending.get("recipe") or {}
         values = pending.get("values") or {}
-        if pending or self.store.history_get(pid) is None:
-            self.store.save_history(
+        if pending or await asyncio.to_thread(self.store.history_get, pid) is None:
+            await asyncio.to_thread(
+                self.store.save_history,
                 {
                     "prompt_id": pid,
                     "entry": pending.get("entry") or "recipe",
@@ -922,10 +953,11 @@ class StudioApi:
                     },
                     "filename": img["filename"],
                     "local_path": str(local_path),
-                }
+                },
             )
         pending_runs.pop(pid, None)
-        return {**self._image_result(img["filename"], content), "_local_path": str(local_path)}
+        img_result = await asyncio.to_thread(self._image_result, img["filename"], content)
+        return {**img_result, "_local_path": str(local_path)}
 
     @staticmethod
     def _image_result(filename: str, content: bytes) -> dict:
@@ -944,7 +976,7 @@ class StudioApi:
         if raw_image:
             payload = raw_image.split(",", 1)[1] if raw_image.startswith("data:") and "," in raw_image else raw_image
             try:
-                image_bytes = base64.b64decode(payload, validate=True)
+                image_bytes = await asyncio.to_thread(base64.b64decode, payload, None, True)
             except (ValueError, binascii.Error):
                 return _json({"ok": False, "error": "image_data 不是合法的 base64 图片数据"}, 400)
             if not image_bytes:
@@ -963,8 +995,8 @@ class StudioApi:
             return _json({"ok": False, "error": "图片不能超过 25 MiB"}, 400)
 
         style = str(data.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural"}:
-            return _json({"ok": False, "error": "style 仅支持 auto、danbooru 或 natural"}, 400)
+        if style not in {"auto", "danbooru", "natural", "critique"}:
+            return _json({"ok": False, "error": "style 仅支持 auto、danbooru、natural 或 critique"}, 400)
         model_family = str(data.get("model_family") or "").strip()
         focus = str(data.get("focus") or "").strip()
         read_metadata = _as_bool(data.get("read_metadata", True), default=True)
@@ -993,8 +1025,8 @@ class StudioApi:
         if not idea:
             return _json({"ok": False, "error": "请提供要优化的画面想法（idea）"}, 400)
         style = str(data.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural"}:
-            return _json({"ok": False, "error": "style 仅支持 auto、danbooru 或 natural"}, 400)
+        if style not in {"auto", "danbooru", "natural", "critique"}:
+            return _json({"ok": False, "error": "style 仅支持 auto、danbooru、natural 或 critique"}, 400)
         language = str(data.get("language") or "auto").strip().lower()
         model_family = str(data.get("model_family") or "").strip()
         trigger_words = str(data.get("trigger_words") or "").strip()
@@ -1014,6 +1046,8 @@ class StudioApi:
                 aspect_hint=aspect_hint,
                 focus=focus,
                 loras=data.get("loras"),
+                recipe=str(data.get("recipe") or "").strip(),
+                recipe_store=self.store,
                 use_rag=use_rag,
                 auto_sync_kb=self.optimize_use_rag,
                 families=self.families,
@@ -1085,6 +1119,8 @@ def register_web_apis(
     optimize_use_rag: bool = True,
     optimizer_system_prompt: str = "",
     character_lookup: Any = None,
+    reverse_prompt_tool: Any = None,
+    recipe_tool: Any = None,
 ) -> None:
     if store is None or output_dir is None:
         logger.error("[ComfyUIDirect] WebUI 缺少 recipe store，跳过注册")
@@ -1110,6 +1146,8 @@ def register_web_apis(
         optimize_use_rag=optimize_use_rag,
         optimizer_system_prompt=optimizer_system_prompt,
         character_lookup=character_lookup,
+        reverse_prompt_tool=reverse_prompt_tool,
+        recipe_tool=recipe_tool,
     )
     routes = [
         ("/status", api.status, ["GET"], "ComfyUI 状态"),

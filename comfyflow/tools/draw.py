@@ -36,6 +36,7 @@ from ..resources.catalog import filter_family
 from ..resources.catalog import metadata_for
 from ..resources.catalog import model_argument
 from ..resources.catalog import selection_error
+from ..resources.prompt_db import clean_nai_syntax
 from ..workflows.builder import WorkflowBuilder
 from .common import _ASYNC_GENERATION_HINT, _enqueue_generation, _has_lora_input, _lora_array_schema, _remember_image_path, _remember_prompt_id, _validate_generation_values, _wait_outputs
 from .reference import _match_lora_resources
@@ -84,6 +85,10 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                     "type": "string",
                     "description": "画幅比例，如 3:4、16:9；省略沿用工作流",
                 },
+                "megapixels": {
+                    "type": "number",
+                    "description": "目标像素量（百万像素，如 1.0、1.5、2.0）；省略沿用工作流默认面积",
+                },
                 "artist": {
                     "type": "string",
                     "description": "画师串（仅 anima 等标签家族且需换画风时填已核实 @画师；默认省略保留底味）",
@@ -108,6 +113,10 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 "cfg": {
                     "type": "number",
                     "description": "CFG 引导强度；仅需调整时填",
+                },
+                "guidance": {
+                    "type": "number",
+                    "description": "FluxGuidance 等引导值（仅映射 guidance 槽位的工作流生效）",
                 },
                 "width": {
                     "type": "number",
@@ -180,7 +189,12 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
         if len(hits) == 1:
             return hits[0], None
         if not hits:
-            return None, f"家族 {family} 中未找到可用底模「{query}」。请用 comfyui_lookup(type=model, model_family=家族) 查询后填写返回的 model 值。"
+            near = [
+                model_argument(name, names)
+                for name, _, _ in filename_matches(names, query, include_near=True)[:5]
+            ]
+            hint = f" 近似候选：{'、'.join(near)}。" if near else ""
+            return None, f"家族 {family} 中未找到可用底模「{query}」。{hint}请用 comfyui_lookup(type=model, model_family=家族) 查询后填写返回的 model 值。"
         options = "、".join(model_argument(name, names) for name in hits[:6])
         return None, f"底模名称有歧义，请选择具体的 model 值：{options}。"
 
@@ -207,7 +221,9 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 resolved.append({**item, "name": hits[0]})
                 continue
             if not hits:
-                return None, f"家族 {family} 中未找到可用 LoRA「{query}」。请按 model_family 查询；未知资源需核实后填写完整文件名。"
+                near = [name for name, _, _ in filename_matches(names, query, include_near=True)[:5]]
+                hint = f" 近似候选：{'、'.join(near)}。" if near else ""
+                return None, f"家族 {family} 中未找到可用 LoRA「{query}」。{hint}请按 model_family 查询；未知资源需核实后填写完整文件名。"
             return None, f"LoRA 名称有歧义：{'、'.join(hits[:6])}。请填写含目录的完整文件名。"
         return resolved, None
 
@@ -280,12 +296,20 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 return f"工作流「{workflow_name}」没有映射采样槽位，无法写入采样参数。"
         size_token = str(size_token or "").strip().lower()
         change_size = bool(size_token and size_token != "same")
+        if change_size and not slots.get("size") and slots.get("aspect_ratio") and not values.get("aspect_ratio"):
+            # 工作流仅映射比例选择器时，将 portrait/landscape/square 平滑映射到对应比例
+            ratio_fallback = {"portrait": "3:4", "landscape": "16:9", "square": "1:1"}.get(size_token)
+            if ratio_fallback:
+                values = dict(values)
+                values["aspect_ratio"] = ratio_fallback
+                change_size = False
         if (
             change_size
             or values.get("width") not in (None, "")
             or values.get("height") not in (None, "")
         ) and not slots.get("size"):
-            return f"工作流「{workflow_name}」没有映射画面大小槽位，无法修改画幅。"
+            extra = " 可改用 aspect_ratio 参数调整比例。" if slots.get("aspect_ratio") else ""
+            return f"工作流「{workflow_name}」没有映射画面大小槽位，无法修改画幅。{extra}"
         for role in ("aspect_ratio", "megapixels"):
             if (
                 values.get(role) not in (None, "")
@@ -300,7 +324,66 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
         values = dict(values)
         if "trigger_words" in (recipe or {}).get("defaults", {}):
             values.setdefault("trigger_words", recipe["defaults"]["trigger_words"])
-        values = fill_trigger_words(values, resources, self.auto_trigger_words and bool(slots.get("trigger_words")))
+        values = fill_trigger_words(values, resources, self.auto_trigger_words)
+        # 直出路径轻量清洗：清理误入的 NovelAI 语法（保留 MOSS 换行与 Layout JSON），
+        # 并在工作流已自带 quality 槽位时去重正文里重复堆叠的同款画质空词。
+        family_hint = family.name if family is not None else str((recipe or {}).get("family") or "")
+        is_tag_family = (
+            (family is not None and family.prompt_style == "danbooru")
+            or any(tok in family_hint.casefold() for tok in ("anima", "illustrious", "noob", "pony", "sdxl"))
+        )
+        cleaned_prompt = clean_nai_syntax(prompt, preserve_newlines=not is_tag_family)
+        if is_tag_family and slots.get("quality"):
+            q_spec = slots["quality"]
+            q_node = wf.get(str(q_spec.get("node") or "")) or {}
+            q_inputs = q_node.get("inputs") or {}
+            q_field = q_spec.get("field") or next(
+                (k for k in ("prompt", "text", "string", "value") if isinstance(q_inputs.get(k), str)), ""
+            )
+            preset_q = str(q_inputs.get(q_field) or "").strip()
+            if preset_q:
+                preset_q_tokens = {
+                    " ".join(part.split()).strip().casefold()
+                    for part in preset_q.split(",")
+                    if part.strip()
+                }
+                kept_parts: list[str] = []
+                for part in cleaned_prompt.split(","):
+                    stripped = part.strip()
+                    if not stripped:
+                        continue
+                    if " ".join(stripped.split()).casefold() in preset_q_tokens:
+                        continue
+                    kept_parts.append(stripped)
+                if kept_parts:
+                    cleaned_prompt = ", ".join(kept_parts)
+        prompt = cleaned_prompt or prompt
+        # 若 LoRA 未指定 strength，优先回落 LoRA Manager 的推荐权重
+        if isinstance(values.get("loras"), list) and resources.get("lora_meta"):
+            enriched_loras = []
+            lora_meta = resources.get("lora_meta") or {}
+            for item in values["loras"]:
+                if isinstance(item, dict) and item.get("name") and item.get("strength") is None:
+                    info = lora_meta.get(item["name"]) or {}
+                    tips = info.get("usage_tips")
+                    if isinstance(tips, str):
+                        try:
+                            import json as _json
+                            tips = _json.loads(tips)
+                        except ValueError:
+                            tips = None
+                    rec = (
+                        tips.get("strength")
+                        if isinstance(tips, dict) and tips.get("strength") not in (None, "")
+                        else info.get("recommended_weight")
+                    )
+                    if rec not in (None, ""):
+                        try:
+                            item = {**item, "strength": float(rec)}
+                        except (TypeError, ValueError):
+                            pass
+                enriched_loras.append(item)
+            values["loras"] = enriched_loras
         values["prompt"] = prompt
         values["seed"] = seed
         try:
@@ -315,6 +398,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                     int(height) if height else None,
                     size_token,
                     presets=(recipe or {}).get("size_presets"),
+                    family=family_hint,
                 )
                 values = _validate_generation_values(values)
             apply_slots(
@@ -322,6 +406,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
                 slots,
                 values,
                 drop_nodes=drop_nodes,
+                family=family_hint,
             )
         except (TypeError, ValueError) as e:
             return f"生成失败：参数错误（{e}）"
@@ -500,6 +585,7 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
             ("megapixels", "megapixels"),
             ("steps", "steps"),
             ("cfg", "cfg"),
+            ("guidance", "guidance"),
             ("sampler_name", "sampler_name"),
             ("scheduler", "scheduler"),
             ("denoise", "denoise"),

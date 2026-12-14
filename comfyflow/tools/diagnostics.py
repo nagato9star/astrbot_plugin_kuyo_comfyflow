@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from astrbot.api import FunctionTool
@@ -39,7 +40,14 @@ class ComfyuiSystemStatsTool(FunctionTool[AstrAgentContext]):
             return "?"
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        stats = await self.client.get_system_stats()
+        include_queue = _as_bool(kwargs.get("include_queue", True), default=True)
+        if include_queue:
+            stats, queue = await asyncio.gather(
+                self.client.get_system_stats(),
+                self.client.get_queue(),
+            )
+        else:
+            stats, queue = await self.client.get_system_stats(), None
         parts = ["【ComfyUI 系统状态】"]
         if stats is None:
             parts.append("系统状态获取失败。")
@@ -61,8 +69,7 @@ class ComfyuiSystemStatsTool(FunctionTool[AstrAgentContext]):
             vf = dev.get("vram_free")
             if vr:
                 parts.append(f"显存: 总 {self._gb(vr)} / 空闲 {self._gb(vf)}")
-        if _as_bool(kwargs.get("include_queue", True), default=True):
-            queue = await self.client.get_queue()
+        if include_queue:
             if queue is None:
                 parts.append("全局队列获取失败。")
             else:
@@ -154,7 +161,7 @@ class ComfyuiValidateWorkflowTool(FunctionTool[AstrAgentContext]):
         if not raw:
             return "校验失败：workflow 不能为空。"
         try:
-            wf = self._load_wf(raw)
+            wf = await asyncio.to_thread(self._load_wf, raw)
         except ValueError as e:
             return f"校验失败：{e}"
         if wf is None:
@@ -213,7 +220,9 @@ class ComfyuiUploadFileTool(FunctionTool[AstrAgentContext]):
         if not p.is_file():
             return f"上传失败：文件不存在 {p}"
         try:
-            content = p.read_bytes()
+            if p.stat().st_size > 25 * 1024 * 1024:
+                return "上传失败：单张图片文件不能超过 25 MiB。"
+            content = await asyncio.to_thread(p.read_bytes)
         except OSError as e:
             return f"上传失败：读取文件出错（{e}）"
         name, err = await self.client.upload_image(p.name, content)

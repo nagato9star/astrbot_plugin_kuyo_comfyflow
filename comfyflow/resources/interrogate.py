@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import struct
@@ -31,16 +32,33 @@ _PROMPT_NODE_CLASSES = {
 _DANBOORU_SYSTEM = (
     "You are an automated computer-vision art-cataloging and Danbooru taxonomy indexer.\n"
     "Your task is purely technical visual annotation for digital illustration organization and style analysis.\n"
-    "Analyze the visual composition and output ONLY concise English Danbooru-style comma-separated tags using neutral, "
+    "Analyze the visual composition and output ONLY concise lowercase English Danbooru-style comma-separated tags using neutral, "
     "clinical/art-historical and apparel-taxonomy terminology.\n"
     "Order tags roughly as: subject count & archetype (e.g. 1girl, solo), hair/eyes/features, "
     "garment cuts/accessories/footwear, posture/gesture/expression, framing/camera angle (e.g. upper body, dutch angle), "
     "setting/background, lighting/color palette, artistic medium/rendering style.\n"
     "Rules:\n"
-    "- Output pure comma-separated tags in English only (no numbering, no bullet points, no Chinese, no markdown fences, no commentary).\n"
+    "- Output pure lowercase comma-separated tags in English with spaces instead of underscores (e.g. 'long hair', 'looking back').\n"
+    "- No numbering, no bullet points, no Chinese, no markdown fences, no commentary, no '(tag:1.2)' or '{{...}}' weight syntax.\n"
     "- Use objective, matter-of-fact visual taxonomy terms; avoid subjective, sensational, or conversational wording.\n"
     "- Avoid filler quality tags like masterpiece or best quality unless explicitly requested.\n"
     "- Record only clearly visible visual elements without inventing unseen details."
+)
+
+_CRITIQUE_SYSTEM = (
+    "You are a senior 2D illustration & AI image-generation art director performing objective visual QA review.\n"
+    "Inspect the generated image carefully and output a concise, actionable review in Chinese using EXACTLY these five sections:\n"
+    "[构图与景别] Framing, subject placement, cropping, depth layering, or awkward dead space.\n"
+    "[光影与色彩] Light direction consistency, shadow quality, contrast, and color harmony (note flat lighting or muddy tones).\n"
+    "[人体与画面瑕疵] Hands/fingers, face/eyes alignment, limb proportions, clothing physics, background distortion, or extra artifacts.\n"
+    "[画风与一致性] Medium consistency (e.g. unwanted 3D/photorealistic drift in 2D anime, style blur, or texture mismatch).\n"
+    "[修改建议] Concrete recommendation: whether to fix locally via comfyui_edit or redraw via comfyui_draw, plus 2-4 exact prompt adjustments.\n"
+    "Keep each section crisp (1-2 sentences). Stay strictly faithful to what is visible in the image."
+)
+
+_CRITIQUE_FOCUS_RE = re.compile(
+    r"(?:瑕疵|缺陷|复盘|审图|检查|找错|崩坏|诊断|评价|问题|critique|review|artifact|anatomy|flaw|defect|qa)",
+    re.IGNORECASE,
 )
 
 _NATURAL_SYSTEM = (
@@ -150,6 +168,19 @@ def _resolve_text_input(wf: dict[str, Any], value: Any, seen: set[str] | None = 
         if direct:
             return direct
         inputs = node.get("inputs") or {}
+        # 支持 Anima 五段式常用的 JoinStringMulti（string_1..string_N 拼接）
+        string_keys = sorted(
+            (k for k in inputs if re.fullmatch(r"string_\d+", str(k))),
+            key=lambda k: int(str(k).split("_", 1)[1]),
+        )
+        if string_keys:
+            joined: list[str] = []
+            for sk in string_keys:
+                piece = _resolve_text_input(wf, inputs[sk], seen)
+                if piece and piece not in joined:
+                    joined.append(piece)
+            if joined:
+                return ", ".join(joined)
         for key in ("text", "prompt", "string", "text_a", "text_b"):
             if key in inputs:
                 resolved = _resolve_text_input(wf, inputs[key], seen)
@@ -222,6 +253,14 @@ def _parse_comfyui_prompt_graph(raw_prompt: str) -> dict[str, Any] | None:
             if isinstance(val, (int, float, str)) and val != "":
                 params[key] = val
 
+    size_spec = slots.get("size") or {}
+    size_node = wf.get(str(size_spec.get("node") or ""))
+    if isinstance(size_node, dict):
+        sz_inputs = size_node.get("inputs") or {}
+        w_val, h_val = sz_inputs.get("width"), sz_inputs.get("height")
+        if isinstance(w_val, (int, float)) and isinstance(h_val, (int, float)) and w_val > 0 and h_val > 0:
+            params["Size"] = f"{int(w_val)}x{int(h_val)}"
+
     loras: list[str] = []
     for node in wf.values():
         if not isinstance(node, dict):
@@ -283,9 +322,132 @@ def _parse_a1111_parameters(raw: str) -> dict[str, Any] | None:
     }
 
 
+def _extract_exif_text_payloads(exif_bytes: bytes) -> list[str]:
+    """从 TIFF/EXIF 二进制块中无依赖提取 ComfyUI Prompt JSON 或 A1111 UserComment 文本。"""
+    payloads: list[str] = []
+    raw = exif_bytes[6:] if exif_bytes.startswith(b"Exif\x00\x00") else exif_bytes
+    if len(raw) >= 8 and raw[:2] in (b"II", b"MM"):
+        endian = "<" if raw[:2] == b"II" else ">"
+        try:
+            ifd0_off = struct.unpack_from(endian + "I", raw, 4)[0]
+            ifds = [ifd0_off]
+            seen_ifds: set[int] = set()
+            while ifds:
+                off = ifds.pop(0)
+                if off in seen_ifds or off + 2 > len(raw):
+                    continue
+                seen_ifds.add(off)
+                count = struct.unpack_from(endian + "H", raw, off)[0]
+                pos = off + 2
+                for _ in range(count):
+                    if pos + 12 > len(raw):
+                        break
+                    tag, typ, cnt, val_off = struct.unpack_from(endian + "HHII", raw, pos)
+                    pos += 12
+                    if tag == 0x8769:  # ExifIFD pointer
+                        ifds.append(val_off)
+                        continue
+                    if tag not in (0x010E, 0x010F, 0x0110, 0x9286):  # ImageDescription / Make / Model / UserComment
+                        continue
+                    byte_len = cnt if typ in (1, 2, 7) else 0
+                    if byte_len <= 0:
+                        continue
+                    blob = raw[pos - 4 : pos - 4 + byte_len] if byte_len <= 4 else raw[val_off : val_off + byte_len]
+                    if tag == 0x9286 and len(blob) >= 8:
+                        prefix, body = blob[:8], blob[8:]
+                        if prefix.startswith(b"UNICODE"):
+                            for enc in ("utf-16-be", "utf-16-le", "utf-8"):
+                                try:
+                                    txt = body.decode(enc).strip("\x00 ").strip()
+                                    if txt and ("Steps:" in txt or "{" in txt or "," in txt):
+                                        payloads.append(txt)
+                                        break
+                                except UnicodeDecodeError:
+                                    continue
+                        else:
+                            txt = body.decode("utf-8", errors="replace").strip("\x00 ").strip()
+                            if txt:
+                                payloads.append(txt)
+                    else:
+                        txt = blob.decode("utf-8", errors="replace").strip("\x00 ").strip()
+                        if txt:
+                            payloads.append(txt)
+        except struct.error:
+            pass
+    # 兜底：部分 ComfyUI WebP EXIF 直接嵌入明文 "Prompt:{...}"
+    if not payloads:
+        decoded = exif_bytes.decode("utf-8", errors="ignore")
+        if "Prompt:" in decoded or "Steps:" in decoded:
+            payloads.append(decoded)
+    return payloads
+
+
+def _decode_webp_or_jpeg_chunks(content: bytes) -> dict[str, str]:
+    """提取 WebP (RIFF EXIF/XMP) 或 JPEG (APP1 Exif) 内嵌的 ComfyUI / A1111 元数据。"""
+    texts: list[str] = []
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        offset = 12
+        total = len(content)
+        while offset + 8 <= total:
+            ctype = content[offset : offset + 4]
+            csize = struct.unpack_from("<I", content, offset + 4)[0]
+            start = offset + 8
+            end = start + csize
+            if end > total:
+                break
+            data = content[start:end]
+            if ctype == b"EXIF":
+                texts.extend(_extract_exif_text_payloads(data))
+            elif ctype == b"XMP ":
+                texts.append(data.decode("utf-8", errors="ignore"))
+            offset = end + (csize & 1)
+    elif content.startswith(b"\xff\xd8"):
+        offset = 2
+        total = len(content)
+        while offset + 4 <= total:
+            if content[offset] != 0xFF:
+                break
+            marker = content[offset + 1]
+            if marker in (0xDA, 0xD9):  # SOS / EOI
+                break
+            seg_len = struct.unpack_from(">H", content, offset + 2)[0]
+            if seg_len < 2 or offset + 2 + seg_len > total:
+                break
+            seg = content[offset + 4 : offset + 2 + seg_len]
+            if marker == 0xE1 and seg.startswith(b"Exif\x00\x00"):
+                texts.extend(_extract_exif_text_payloads(seg))
+            offset += 2 + seg_len
+
+    chunks: dict[str, str] = {}
+    for text in texts:
+        t = text.strip()
+        if not t:
+            continue
+        if t.lower().startswith("prompt:"):
+            candidate = t.split(":", 1)[1].strip()
+            if candidate.startswith("{"):
+                chunks["prompt"] = candidate
+                continue
+        if "Prompt:{" in t:
+            idx = t.find("Prompt:{")
+            candidate = t[idx + len("Prompt:") :].strip()
+            end = candidate.rfind("}")
+            if end > 0:
+                chunks["prompt"] = candidate[: end + 1]
+                continue
+        if t.startswith("{") and '"class_type"' in t:
+            chunks["prompt"] = t
+            continue
+        if "Steps:" in t and ("Sampler:" in t or "CFG scale:" in t or "Negative prompt:" in t):
+            chunks["parameters"] = t
+    return chunks
+
+
 def extract_image_metadata(content: bytes) -> dict[str, Any] | None:
-    """从 PNG/内嵌块读取 ComfyUI、A1111 或 NovelAI 的生成提示词元数据。"""
+    """从 PNG / WebP / JPEG 内嵌块读取 ComfyUI、A1111 或 NovelAI 的生成提示词元数据。"""
     chunks = _decode_png_text_chunks(content)
+    if not chunks:
+        chunks = _decode_webp_or_jpeg_chunks(content)
     if not chunks:
         return None
 
@@ -309,11 +471,15 @@ def extract_image_metadata(content: bytes) -> dict[str, Any] | None:
             try:
                 comment = json.loads(comment_raw)
                 if isinstance(comment, dict):
-                    prompt = str(comment.get("prompt") or prompt).strip()
-                    negative = str(comment.get("uc") or "").strip()
+                    v4_pos = ((comment.get("v4_prompt") or {}).get("caption") or {}).get("base_caption")
+                    v4_neg = ((comment.get("v4_negative_prompt") or {}).get("caption") or {}).get("base_caption")
+                    prompt = str(comment.get("prompt") or v4_pos or prompt).strip()
+                    negative = str(comment.get("uc") or v4_neg or "").strip()
                     for key in ("steps", "scale", "sampler", "seed"):
                         if key in comment:
                             params[key] = comment[key]
+                    if comment.get("width") and comment.get("height"):
+                        params["Size"] = f"{comment['width']}x{comment['height']}"
             except (TypeError, ValueError):
                 pass
         if prompt or negative:
@@ -330,7 +496,7 @@ def extract_image_metadata(content: bytes) -> dict[str, Any] | None:
 
 def resolve_interrogate_style(style: str, model_family: str = "", families: Any = None) -> str:
     norm = str(style or "auto").strip().casefold()
-    if norm in {"danbooru", "natural"}:
+    if norm in {"danbooru", "natural", "critique"}:
         return norm
     if model_family and families is not None and hasattr(families, "get"):
         family_obj = families.get(model_family)
@@ -346,9 +512,12 @@ def build_vision_prompts(
     focus: str = "",
     custom_system_prompt: str = "",
 ) -> tuple[str, str]:
-    if style == "danbooru":
+    if style == "critique":
+        system_prompt = _CRITIQUE_SYSTEM
+        user_prompt = "请对这张成图做客观视觉审图复盘，指出构图、光影、人体/画面瑕疵与画风问题，并给出可执行的改图或重绘建议。"
+    elif style == "danbooru":
         system_prompt = _DANBOORU_SYSTEM
-        user_prompt = "Index this artwork with standardized English Danbooru visual taxonomy tags."
+        user_prompt = "Index this artwork with standardized lowercase English Danbooru visual taxonomy tags."
     elif style == "natural":
         system_prompt = _NATURAL_SYSTEM
         user_prompt = "Produce an objective English visual-composition prompt for this artwork."
@@ -356,7 +525,7 @@ def build_vision_prompts(
         system_prompt = _AUTO_SYSTEM
         user_prompt = "Produce both an objective English visual-composition prompt and standardized Danbooru tags for this artwork."
     override = str(custom_system_prompt or "").strip()
-    if override:
+    if override and style != "critique":
         system_prompt = override
     focus_text = str(focus or "").strip()
     if focus_text:
@@ -375,10 +544,13 @@ async def reverse_prompt(
     families: Any = None,
     vision: VisionInterrogateClient | None = None,
 ) -> dict[str, Any]:
-    """先尝试读取图片内嵌生成元数据；未命中则走云端 VLM 反推提示词。"""
+    """先尝试读取图片内嵌生成元数据；未命中则走云端 VLM 反推提示词或视觉审图复盘。"""
     resolved_style = resolve_interrogate_style(style, model_family, families)
+    # 若显式关闭元数据读取且 focus 明显指向视觉审图/瑕疵复盘，自动切入 critique 模式（修复 SKILL.md 审图闭环）
+    if not read_metadata and resolved_style != "critique" and focus and _CRITIQUE_FOCUS_RE.search(focus):
+        resolved_style = "critique"
     if read_metadata:
-        meta = extract_image_metadata(image_bytes)
+        meta = await asyncio.to_thread(extract_image_metadata, image_bytes)
         if meta is not None and (meta.get("prompt") or meta.get("negative_prompt")):
             return {
                 **meta,

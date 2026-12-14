@@ -86,6 +86,9 @@ class ComfyuiJobTool(FunctionTool[AstrAgentContext]):
             self.client, self.output_dir, pid, images=images, paths=paths
         )
         cache[pid] = {"images": images, "paths": paths}
+        if len(cache) > 128:
+            for old_key in list(cache)[:-128]:
+                cache.pop(old_key, None)
         if error:
             return "补下载失败：" + hide_task_ids(error, [pid])
         if job is not None and paths != job.get("paths"):

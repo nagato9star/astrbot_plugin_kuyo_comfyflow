@@ -27,18 +27,37 @@ async def recover_outputs(client, output_dir, prompt_id, *, images=None, paths=(
         return [], [], f"任务 {prompt_id} 无图片输出。"
 
     recovered = paths + [None] * max(0, len(images) - len(paths))
-    for index, image in enumerate(images):
+    missing_indices: list[int] = []
+    for index in range(len(images)):
         if recovered[index] and await asyncio.to_thread(reuse_images, [recovered[index]]):
             continue
+        missing_indices.append(index)
+
+    if not missing_indices:
+        return images, recovered, None
+
+    sem = asyncio.Semaphore(4)
+
+    async def _fetch_one(index: int) -> tuple[int, str | None, str | None]:
+        image = images[index]
         filename = str(image.get("filename") or "")
-        content = await client.download_image(
-            filename, image.get("subfolder", ""), image_type=image.get("type", "output")
-        )
-        if not content:
-            return images, recovered, f"图片下载失败（{filename}）。"
-        try:
-            path = await asyncio.to_thread(save_image, output_dir, filename, content)
-        except (OSError, ValueError) as error:
-            return images, recovered, f"图片保存失败（{filename}）：{error}"
-        recovered[index] = str(path)
-    return images, recovered, None
+        async with sem:
+            content = await client.download_image(
+                filename, image.get("subfolder", ""), image_type=image.get("type", "output")
+            )
+            if not content:
+                return index, None, f"图片下载失败（{filename}）。"
+            try:
+                path = await asyncio.to_thread(save_image, output_dir, filename, content)
+            except (OSError, ValueError) as error:
+                return index, None, f"图片保存失败（{filename}）：{error}"
+            return index, str(path), None
+
+    results = await asyncio.gather(*(_fetch_one(idx) for idx in missing_indices))
+    first_error: str | None = None
+    for index, saved_path, err in results:
+        if saved_path is not None:
+            recovered[index] = saved_path
+        elif first_error is None:
+            first_error = err
+    return images, recovered, first_error
