@@ -1660,9 +1660,10 @@ class ComfyUIClient:
                 events.forget(prompt_id)
         return None, f"等待超时（{budget:g}s），任务可能仍在排队或执行。prompt_id: {prompt_id}，可继续查询该任务。"
 
-    async def _node_resource_snapshot(self) -> tuple[dict, set[str]] | None:
+    async def _node_resource_snapshot(self, *, force_refresh: bool = False) -> tuple[dict, set[str]] | None:
         """从加载节点读取目录，包括自定义节点提供的资源。"""
-        deadline = min(self.request_timeout, 5.0)
+        cap = 15.0 if force_refresh else 5.0
+        deadline = min(self.request_timeout, cap)
         try:
             async with asyncio.timeout(deadline):
                 obj = await self.get_object_info(force_refresh=True)
@@ -1722,14 +1723,18 @@ class ComfyUIClient:
             fresh = (not force_refresh and not has_model_aliases and cached and self.cache_ttl > 0
                      and time.time() - cached.get("fetched_at", 0) < self.cache_ttl)
             if not fresh:
+                if force_refresh:
+                    # 显式刷新时一并失效 LoRA Manager 内存目录缓存，避免刚加入的新 LoRA 查不到 base_model 元数据
+                    self._lora_manager_catalog_cache = None
+                    self._lora_manager_catalog_at = 0.0
                 direct = prefer_folders and not cached
                 if direct:
                     snapshot = await self._folder_resource_snapshot()
                     from_node_catalog = snapshot is None
                     if snapshot is None:
-                        snapshot = await self._node_resource_snapshot()
+                        snapshot = await self._node_resource_snapshot(force_refresh=force_refresh)
                 else:
-                    snapshot = await self._node_resource_snapshot()
+                    snapshot = await self._node_resource_snapshot(force_refresh=force_refresh)
                     from_node_catalog = snapshot is not None
                     if snapshot is None:
                         snapshot = await self._folder_resource_snapshot()

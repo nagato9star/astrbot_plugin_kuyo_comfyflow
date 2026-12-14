@@ -445,7 +445,45 @@ async def test_round2_metadata_recipe_lora_and_hygiene():
         _remember_image_path(shared, ctx, Path(f"/tmp/img_{i}.png"))
     assert len(shared["last_prompt_ids"]) == 256
     assert len(shared["last_image_paths"]) == 256
-    print("  round-2 WebP/JPEG metadata + recipe/LoRA optimizer + bounded shared maps OK")
+
+    # 5) 复现并验证「新导入无家族关键词 LoRA（如 femme-soeur-v4）被静默隐藏」Bug 修复
+    from comfyflow.tools.reference import ComfyuiLookupTool
+
+    class FakeLoraClient(ComfyUIClient):
+        resource_family_rules = []
+
+        def __init__(self):
+            super().__init__("127.0.0.1", 8188)
+            self.res = {
+                "unet_name": [],
+                "lora_name": [
+                    "femme-soeur-anima-base-v1.safetensors",
+                    "femme-soeur-v4.safetensors",
+                ],
+                "lora_meta": {},
+            }
+
+        async def catalog_resources(self, force_refresh=False):
+            return self.res
+
+        async def selected_lora_metadata(self, resources, names, **kwargs):
+            return resources
+
+        async def list_models_folder(self, folder):
+            return list(self.res["lora_name"]) if folder == "loras" else []
+
+    ltool = ComfyuiLookupTool(client=FakeLoraClient())
+    # 5a) 搜 "soeur" 命中 v1 时，必须提示另有未归类 v4，不得静默隐藏
+    out_soeur = await ltool.call(None, type="lora", query="soeur", refresh=True)
+    assert "femme-soeur-anima-base-v1.safetensors" in out_soeur
+    assert "femme-soeur-v4.safetensors" in out_soeur and "未归类" in out_soeur
+    # 5b) 搜 "v4"（仅 unknown 命中）时，回退必须把 v4 展示给 LLM，不能被 _resource_page 二次过滤丢弃
+    out_v4 = await ltool.call(None, type="lora", query="v4", refresh=True)
+    assert "femme-soeur-v4.safetensors" in out_v4 and "无匹配项" not in out_v4
+    # 5c) type="folder", folder="loras" 裸列目录必须列出全部实际文件（含 unknown v4）
+    out_folder = await ltool.call(None, type="folder", folder="loras")
+    assert "femme-soeur-v4.safetensors" in out_folder and "femme-soeur-anima-base-v1.safetensors" in out_folder
+    print("  round-2 WebP/JPEG metadata + recipe/LoRA optimizer + bounded shared maps + unknown LoRA discovery OK")
 
 
 async def main():
