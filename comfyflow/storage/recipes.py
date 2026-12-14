@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -117,6 +118,7 @@ class RecipeStore:
         self.recipe_dir.mkdir(parents=True, exist_ok=True)
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self._warned_missing: set[str] = set()
+        self._file_cache: dict[str, tuple[int, int, dict]] = {}
 
     def path_for(self, recipe_id: str) -> Path:
         rid = slugify(recipe_id)
@@ -125,10 +127,7 @@ class RecipeStore:
     def list(self) -> list[dict]:
         rows = []
         for path in sorted(self.recipe_dir.glob("*.json")):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
+            data = self._load(path)
             if not isinstance(data, dict):
                 continue
             rows.append(self._public(data, path.stem))
@@ -375,9 +374,16 @@ class RecipeStore:
             return None
 
     def _load(self, path: Path) -> dict | None:
+        key = str(path)
         try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            cached = self._file_cache.get(key)
+            if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
+                return copy.deepcopy(cached[2])
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
+            self._file_cache.pop(key, None)
             logger.warning(f"[ComfyUIDirect] 读取配方失败 {path.name}: {e}")
             return None
         if not isinstance(data, dict):
@@ -385,6 +391,9 @@ class RecipeStore:
         data.setdefault("id", path.stem)
         data.setdefault("slots", {})
         data.setdefault("defaults", {})
+        if len(self._file_cache) >= 256:
+            self._file_cache.pop(next(iter(self._file_cache)))
+        self._file_cache[key] = (stamp[0], stamp[1], copy.deepcopy(data))
         return data
 
     def _public(self, data: dict, stem: str) -> dict:

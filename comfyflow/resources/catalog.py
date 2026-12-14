@@ -6,19 +6,11 @@ import fnmatch
 import re
 from collections import Counter
 from difflib import SequenceMatcher
+from functools import lru_cache
 
-
-def canonical_family(value: str) -> str:
-    text = str(value or "").strip().casefold()
-    aliases = {"krea": "krea2", "krea 2": "krea2", "sd_xl": "sdxl",
-               "sd xl": "sdxl", "sdxl 1.0": "sdxl", "sd 1.5": "sd15"}
-    return aliases.get(text, text)
-
-
-def infer_family(value: str) -> str:
-    text = str(value or "").casefold().replace("\\", "/")
-    # Specific architectures come first; FLUX.1 Krea remains a Flux model.
-    patterns = (
+_FAMILY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat), fam)
+    for pat, fam in (
         (r"moss[ _.-]*image|(?:^|[/_. -])moss(?:[/_. -]|$)", "moss"),
         (r"krea[ _.-]*2|^krea$", "krea2"), (r"flux", "flux"),
         (r"anima(?![a-z])", "anima"), (r"illustrious|noobai", "illustrious"),
@@ -29,10 +21,30 @@ def infer_family(value: str) -> str:
         (r"(?:^|[/_. -])wan(?:[0-9/_. -]|$)", "wan"),
         (r"hunyuan", "hunyuan"), (r"hidream", "hidream"), (r"ltx", "ltxv"),
     )
-    for pattern, family in patterns:
-        if re.search(pattern, text):
+)
+_SLASH_RE = re.compile(r"[/\\]+")
+_EXT_RE = re.compile(r"\.(?:safetensors|ckpt|pt|pth|sft|bin|gguf)$")
+_NON_WORD_RE = re.compile(r"[\W_]+")
+
+
+def canonical_family(value: str) -> str:
+    text = str(value or "").strip().casefold()
+    aliases = {"krea": "krea2", "krea 2": "krea2", "sd_xl": "sdxl",
+               "sd xl": "sdxl", "sdxl 1.0": "sdxl", "sd 1.5": "sd15"}
+    return aliases.get(text, text)
+
+
+@lru_cache(maxsize=4096)
+def _infer_family_cached(text: str) -> str:
+    for pattern, family in _FAMILY_PATTERNS:
+        if pattern.search(text):
             return family
     return ""
+
+
+def infer_family(value: str) -> str:
+    text = str(value or "").casefold().replace("\\", "/")
+    return _infer_family_cached(text)
 
 
 def resource_family(name: str, metadata: dict | None = None, rules=None,
@@ -77,8 +89,9 @@ def filter_family(names: list[str], metadata: dict, family: str, rules=None,
     return result
 
 
+@lru_cache(maxsize=4096)
 def _resource_path(value: str) -> str:
-    return re.sub(r"[/\\]+", "/", str(value)).casefold()
+    return _SLASH_RE.sub("/", str(value)).casefold()
 
 
 def exact_matches(names: list[str], query: str) -> list[str]:
@@ -96,10 +109,11 @@ def model_argument(name: str, names: list[str]) -> str:
     return basename if set(exact_matches(names, basename)) == {name} else path
 
 
+@lru_cache(maxsize=4096)
 def _name_key(value: str) -> str:
     text = str(value).replace("\\", "/").casefold()
-    text = re.sub(r"\.(?:safetensors|ckpt|pt|pth|sft|bin|gguf)$", "", text)
-    return re.sub(r"[\W_]+", "", text)
+    text = _EXT_RE.sub("", text)
+    return _NON_WORD_RE.sub("", text)
 
 
 def explicitly_named(name: str, query: str) -> bool:
@@ -117,15 +131,23 @@ def _near_name_score(query: str, name: str) -> float:
     if not base:
         return 0.0
     matcher = SequenceMatcher(None, query, base)
+    if matcher.real_quick_ratio() < 0.35:
+        return 0.0
     block = max(matcher.get_matching_blocks(), key=lambda item: item.size)
     if block.size < max(3, len(query) // 2):
         return 0.0
     center = max(0, block.b - block.a)
-    scores = [matcher.ratio()]
+    best = matcher.ratio()
     for start in range(max(0, center - 2), min(len(base), center + 3)):
         for length in range(max(1, len(query) - 2), len(query) + 3):
-            scores.append(SequenceMatcher(None, query, base[start:start + length]).ratio())
-    return max(scores)
+            sub = base[start:start + length]
+            sub_matcher = SequenceMatcher(None, query, sub)
+            if sub_matcher.quick_ratio() <= best:
+                continue
+            score = sub_matcher.ratio()
+            if score > best:
+                best = score
+    return best
 
 
 def filename_matches(

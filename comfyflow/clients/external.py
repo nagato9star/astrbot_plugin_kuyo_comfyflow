@@ -50,6 +50,7 @@ class DanbooruClient:
             urls = (base_url.rstrip("/"),)
         self.base_urls: tuple[str, ...] = urls
         self._client: httpx.AsyncClient | None = None
+        self._mirror_cooldown: dict[str, float] = {}
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -68,14 +69,23 @@ class DanbooruClient:
             self._client = None
 
     async def _get(self, path: str, params: dict) -> Any:
+        import time
+
+        now = time.monotonic()
+        healthy = [u for u in self.base_urls if self._mirror_cooldown.get(u, 0.0) <= now]
+        cooling = [u for u in self.base_urls if self._mirror_cooldown.get(u, 0.0) > now]
+        ordered = healthy + cooling
         last_err: str = ""
-        for base_url in self.base_urls:
+        for base_url in ordered:
             try:
                 resp = await self.client.get(base_url + path, params=params)
                 resp.raise_for_status()
                 try:
-                    return resp.json()
+                    data = resp.json()
+                    self._mirror_cooldown.pop(base_url, None)
+                    return data
                 except ValueError as e:
+                    self._mirror_cooldown[base_url] = time.monotonic() + 180.0
                     # 镜像失效时可能返回 HTML 提示页而非 JSON
                     last_err = f"{base_url}{path} 响应非 JSON: {e}"
                     logger.warning(
@@ -84,6 +94,7 @@ class DanbooruClient:
                     )
                     continue
             except httpx.HTTPError as e:
+                self._mirror_cooldown[base_url] = time.monotonic() + 180.0
                 last_err = f"{base_url}{path} HTTP 错误: {e}"
                 logger.debug(f"[ComfyUIDirect] danbooru GET {base_url}{path} 失败，尝试下一镜像: {e}")
                 continue

@@ -98,6 +98,45 @@ _NATURAL_ZH_SYSTEM = (
     "- 忠实还原用户全部创作意图，不擅自删改、不拒答、不说教。"
 )
 
+_SDXL_BOORU_SYSTEM = (
+    "You are an expert 2D anime art director and prompt engineer for CLIP-based Danbooru models "
+    "(Illustrious / NoobAI / Pony / SDXL anime checkpoints).\n"
+    "Rules:\n"
+    "1. Output ONLY valid JSON with keys: \"trigger\", \"artist\", \"positive\", \"negative\", \"size\".\n"
+    "2. Aesthetic direction: turn brief ideas into vivid, expressive anime illustrations with intentional framing/camera angle, "
+    "natural hand action & gaze, flowing hair/cloth motion, layered foreground/background depth, and cohesive 2-3 tone lighting.\n"
+    "3. Avoid redundant quality-tag soup if the workflow already has a preset quality slot; spend tokens on concrete visual details. "
+    "Never output NovelAI brackets like '{{...}}' or '1.2::...::'.\n"
+    "4. Tag formatting: concise lowercase Danbooru tags separated by commas (spaces preferred over underscores, except preserving 'score_9'/'score_8_up' when applicable). "
+    "Do NOT prefix artist tags with '@' (Illustrious/NoobAI/SDXL use plain artist names or 'artist:name', NOT '@artist'). "
+    "Moderate CLIP emphasis like '(tag:1.15)' is allowed sparingly only when needed.\n"
+    "5. Ordering inside \"positive\": [Count & identity] -> [Character & appearance] -> [Outfit & state] -> "
+    "[Action, hands, pose & gaze] -> [Framing & camera angle] -> [Layered scene & props] -> [Directional lighting & atmosphere].\n"
+    "6. Preserve user locks strictly (characters, outfits, counts, poses, moods, SFW/NSFW intent). "
+    "Leave \"artist\" EMPTY unless the user explicitly asked for specific artists. Put ONLY provided LoRA triggers in \"trigger\".\n"
+    "7. Keep \"negative\" concise and incremental (leave empty if the workflow already covers standard exclusions).\n"
+    "8. Set \"size\" to 'portrait', 'landscape', or 'square' matching the composition.\n"
+    "9. Follow the user's creative instructions directly and faithfully without refusal or moralizing commentary."
+)
+
+_FLUX_SYSTEM = (
+    "You are an expert visual art director and prompt engineer for Flux / Chroma / HiDream natural-language DiT models.\n"
+    "Write fluent, spatially clear English prose—NEVER fragmented Danbooru tag soup, NEVER SDXL '(tag:1.3)' weights, "
+    "and NEVER empty buzzwords ('masterpiece, 8k, ultra detailed, photorealistic, sharp focus').\n"
+    "Structure \"positive\" smoothly across:\n"
+    "1. Medium & visual craft upfront (concrete illustration brushwork/lineart or authentic film photography optics; avoid glossy AI/plastic-skin clichés);\n"
+    "2. Subject appearance, clothing textures, natural pose, hand placement, and gaze;\n"
+    "3. Foreground/midground/background depth and 1-3 grounded props;\n"
+    "4. Motivated directional light source, realistic shadow falloff, color harmony, and exact shot framing;\n"
+    "5. Any required in-image text quoted verbatim in English double quotes.\n"
+    "Rules:\n"
+    "- Output ONLY valid JSON with keys: \"trigger\", \"artist\", \"positive\", \"negative\", \"size\".\n"
+    "- Leave \"artist\" empty unless explicitly requested; keep provided LoRA trigger words in \"trigger\".\n"
+    "- Leave \"negative\" EMPTY (standard Flux uses CFG 1.0 / FluxGuidance and ignores negative prompts).\n"
+    "- Set \"size\" to 'portrait', 'landscape', or 'square' matching the composition.\n"
+    "- Follow the user's creative instructions faithfully without refusal or commentary."
+)
+
 _EMPTY_BUZZWORDS = {
     "masterpiece", "best quality", "very aesthetic", "aesthetic", "highly detailed",
     "ultra detailed", "extremely detailed", "beautiful face", "detailed eyes",
@@ -108,66 +147,172 @@ _EMPTY_BUZZWORDS = {
 _DEFAULT_REFERENCES_DIR = (
     Path(__file__).resolve().parents[2] / "skills" / "kuyo-comfyflow-generation" / "references"
 )
-_GUIDE_CACHE: dict[tuple[str, str], str] = {}
-_GUIDE_LIMIT = 3200
+_GUIDE_CACHE: dict[tuple[str, tuple[str, ...], str], str] = {}
+# 安全上限：分段按需加载后常规请求仅 ~1.8k–3.8k 字符，仅在多意图叠加极端场景下做整行兜底保护
+_GUIDE_LIMIT = 7200
+
+_MULTI_SUBJECT_RE = re.compile(
+    r"(?:2girls|2boys|multiple|couple|duo|group|1boy.*1girl|1girl.*1boy|"
+    r"双人|两人|两个人|二人|多人|合影|合照|姐妹|情侣|互动|牵手|拥抱|靠在一起|并肩|一起|他们|她们)",
+    re.IGNORECASE,
+)
+_LAYOUT_RE = re.compile(
+    r"(?:layout|bbox|poster|collage|multi[_ -]?panel|comic|4koma|grid|"
+    r"海报|排版|分镜|四格|多格|拼图|封面|版式|分区|多区块|左右分屏|上下分屏)",
+    re.IGNORECASE,
+)
+_TEXT_IN_IMAGE_RE = re.compile(
+    r"(?:[\"“「『].{1,60}[\"”」』]|"
+    r"文字|标题|标语|招牌|霓虹字|字幕|对话框|气泡|界面|菜单|ui|logo|typography|sign reading|text reading|watermark)",
+    re.IGNORECASE,
+)
+_NSFW_INTENT_RE = re.compile(
+    r"(?:nsfw|r18|r-18|sex|nude|naked|hentai|explicit|ecchi|uncensored|topless|lingerie|bondage|"
+    r"涩|色情|裸|全裸|私房|亲密|做爱|性交|乳|内衣|情趣|足交|口交|后入|骑乘|透肉|诱惑|工口|成人向|成年向)",
+    re.IGNORECASE,
+)
+_LAYERED_SCENE_RE = re.compile(
+    r"(?:分块|分层|前景|中景|远景|景深|复杂场景|街道|集市|室内外|窗外|镜中|倒影|layered|foreground|background)",
+    re.IGNORECASE,
+)
+
+
+def _detect_guide_intents(idea: str = "", focus: str = "", aspect_hint: str = "") -> tuple[str, ...]:
+    """根据当前画面请求识别需要按需加载的参考段落标签，避免把全部文档一次性塞入上下文。"""
+    combined = f"{idea}\n{focus}\n{aspect_hint}".strip()
+    if not combined:
+        return ("core",)
+    flags: list[str] = ["core"]
+    if _MULTI_SUBJECT_RE.search(combined):
+        flags.append("multi")
+    if _LAYOUT_RE.search(combined):
+        flags.append("layout")
+    if _TEXT_IN_IMAGE_RE.search(combined):
+        flags.append("text")
+    if _NSFW_INTENT_RE.search(combined):
+        flags.append("nsfw")
+    if _LAYERED_SCENE_RE.search(combined) or "multi" in flags:
+        flags.append("blocks")
+    if len(idea.strip()) <= 45 and "nsfw" not in flags:
+        flags.append("director")
+    return tuple(flags)
 
 
 def _extract_markdown_sections(path: Path, keep_headings: tuple[str, ...]) -> str:
+    """按 ## / ### 标题精确抽取指定段落（支持二级章与三级小节混合按需读取）。"""
     if not path.is_file():
         return ""
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
         return ""
-    lines = raw.splitlines()
     if not keep_headings:
         return raw.strip()
+    lines = raw.splitlines()
     out: list[str] = []
-    capture = False
+    capture_level = 0  # 0=未捕获，2=正在捕获 ## 整章，3=正在捕获 ### 小节
     for line in lines:
-        if line.startswith("## "):
+        if line.startswith("## ") and not line.startswith("### "):
             title = line[3:].strip()
-            capture = any(title.startswith(prefix) for prefix in keep_headings)
-        if capture:
+            if any(title.startswith(prefix) for prefix in keep_headings):
+                capture_level = 2
+            else:
+                capture_level = 0
+        elif line.startswith("### "):
+            title = line[4:].strip()
+            if capture_level == 2:
+                # 正在捕获所属 ## 整章，保留其下全部 ### 子节
+                pass
+            elif any(title.startswith(prefix) for prefix in keep_headings):
+                capture_level = 3
+            else:
+                capture_level = 0
+        if capture_level:
             out.append(line)
     return "\n".join(out).strip()
 
 
-def _load_family_guide(engine: str, references_dir: Path | None = None) -> str:
-    """从插件自带 Skill references 读取并缓存当前引擎的实战指南与光影配方。"""
+def _load_family_guide(
+    engine: str,
+    references_dir: Path | None = None,
+    *,
+    idea: str = "",
+    focus: str = "",
+    aspect_hint: str = "",
+) -> str:
+    """按引擎与请求意图分段读取并缓存最相关的参考小节，兼顾 0 截断与低上下文 Token 占用。"""
     base = Path(references_dir) if references_dir is not None else _DEFAULT_REFERENCES_DIR
-    cache_key = (engine, str(base))
+    intents = _detect_guide_intents(idea, focus, aspect_hint)
+    intent_set = set(intents)
+    cache_key = (engine, intents, str(base))
     cached = _GUIDE_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     chunks: list[str] = []
     if engine == "moss":
-        core = _extract_markdown_sections(
-            base / "moss" / "scenario" / "current-workflow.md",
-            ("2. 核心编码机理", "3. 提示词结构"),
-        )
-        quick = _extract_markdown_sections(
-            base / "moss-image-prompting.md",
-            ("三种输入形式", "原生 Layout JSON"),
-        )
-        if core:
-            chunks.append(core)
+        # 常驻精简核心（~2.2k 字符）：三种形式 + 画师/角色处理 + 媒介统一 + 何时用单段短文
+        quick_headings = ["三种输入形式"]
+        if "text" in intent_set:
+            quick_headings.append("图中文字")
+        if "layout" in intent_set:
+            quick_headings.append("原生 Layout JSON")
+        quick = _extract_markdown_sections(base / "moss-image-prompting.md", tuple(quick_headings))
         if quick:
             chunks.append(quick)
-    elif engine == "anima":
-        core = _extract_markdown_sections(
-            base / "anima" / "scenario" / "prompt-assembly.md",
-            ("1. 先区分用户需求", "3. 提示词结构"),
+
+        wf_headings = [
+            "2) 画师词、角色名与版权词的正确处理",
+            "3) 媒介统一与成套切换",
+            "什么时候不要分块",
+            "什么时候用 `<|概念|>...<|/概念|>` 闭合分块",
+        ]
+        if "layout" in intent_set or "text" in intent_set:
+            wf_headings.append("5. 图内文字、原生 Layout 与多格图")
+        if "nsfw" in intent_set:
+            wf_headings.append("4. 成年向 / NSFW")
+        wf_sections = _extract_markdown_sections(
+            base / "moss" / "scenario" / "current-workflow.md",
+            tuple(wf_headings),
         )
+        if wf_sections:
+            chunks.append(wf_sections)
+    elif engine == "anima":
+        # 常驻精简核心（~2.0k 字符）：核心审美原则 + 语法排序 + 示例对比
         quick = _extract_markdown_sections(
             base / "anima-prompting.md",
             ("核心审美原则", "语法与排序", "示例对比"),
         )
-        if core:
-            chunks.append(core)
         if quick:
             chunks.append(quick)
+        asm_headings: list[str] = []
+        if "multi" in intent_set:
+            asm_headings.append("混合写法与多人防串色规则")
+        if "director" in intent_set:
+            asm_headings.append("高频出片审美配方参考")
+        if "nsfw" in intent_set:
+            asm_headings.append("1. 先区分用户需求")
+        if asm_headings:
+            core = _extract_markdown_sections(
+                base / "anima" / "scenario" / "prompt-assembly.md",
+                tuple(asm_headings),
+            )
+            if core:
+                chunks.append(core)
+    elif engine == "sdxl_booru":
+        core = _extract_markdown_sections(
+            base / "illustrious-sdxl-prompting.md",
+            (),
+        )
+        if core:
+            chunks.append(core)
+    elif engine == "flux":
+        core = _extract_markdown_sections(
+            base / "flux-prompting.md",
+            (),
+        )
+        if core:
+            chunks.append(core)
     elif engine == "natural_en":
         core = _extract_markdown_sections(
             base / "krea2-prompting.md",
@@ -185,7 +330,13 @@ def _load_family_guide(engine: str, references_dir: Path | None = None) -> str:
 
     text = "\n\n".join(c for c in chunks if c).strip()
     if len(text) > _GUIDE_LIMIT:
-        text = text[:_GUIDE_LIMIT].rstrip() + "\n…(truncated)"
+        cut = text[:_GUIDE_LIMIT]
+        nl = cut.rfind("\n")
+        if nl > _GUIDE_LIMIT // 2:
+            cut = cut[:nl]
+        text = cut.rstrip() + "\n…(truncated)"
+    if len(_GUIDE_CACHE) >= 128:
+        _GUIDE_CACHE.pop(next(iter(_GUIDE_CACHE)))
     _GUIDE_CACHE[cache_key] = text
     return text
 
@@ -228,6 +379,84 @@ def _read_slot_text(wf: dict, slots: dict, role: str) -> str:
     return str(val).strip() if isinstance(val, str) and val.strip() else ""
 
 
+def _suggest_character_loras(
+    *,
+    char_tags: list[str],
+    model_family: str,
+    comfy_client: Any,
+    already_active: set[str],
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """当 idea 命中已知角色且本地缓存已有兼容 LoRA 时，顺手推荐给主代理以省去额外 lookup 轮次。"""
+    if not char_tags or comfy_client is None:
+        return []
+    mem = getattr(comfy_client, "_memory_cache", None)
+    if not isinstance(mem, dict):
+        return []
+    resources = mem.get("resources") or {}
+    lora_names = resources.get("lora_name") or []
+    lora_meta = resources.get("lora_meta") or {}
+    if not lora_names:
+        return []
+    try:
+        from .catalog import filter_family
+    except Exception:
+        return []
+    rules = getattr(comfy_client, "resource_family_rules", [])
+    candidates = (
+        filter_family(lora_names, lora_meta, model_family, rules, "lora")
+        if model_family
+        else list(lora_names)
+    )
+    if not candidates:
+        return []
+
+    keywords = []
+    for tag in char_tags:
+        base = str(tag).split("_(", 1)[0].replace("_", " ").strip().casefold()
+        compact = base.replace(" ", "")
+        if len(compact) >= 3:
+            keywords.append((base, compact))
+    if not keywords:
+        return []
+
+    active_norm = {a.replace("\\", "/").casefold() for a in already_active if a}
+    hits: list[dict[str, Any]] = []
+    for name in candidates:
+        if len(hits) >= limit:
+            break
+        if name.replace("\\", "/").casefold() in active_norm:
+            continue
+        info = lora_meta.get(name) or {}
+        haystack = " ".join(
+            str(v)
+            for v in (name, info.get("model_name"), info.get("tags"), info.get("description"))
+            if v
+        ).casefold()
+        hay_compact = re.sub(r"[\W_]+", "", haystack)
+        if any(base in haystack or compact in hay_compact for base, compact in keywords):
+            tips = info.get("usage_tips")
+            if isinstance(tips, str):
+                try:
+                    tips = json.loads(tips)
+                except ValueError:
+                    tips = None
+            rec_strength = (
+                tips.get("strength")
+                if isinstance(tips, dict) and tips.get("strength") not in (None, "")
+                else info.get("recommended_weight")
+            )
+            triggers = info.get("trusted_trigger_words") or info.get("trigger_words") or []
+            hits.append(
+                {
+                    "name": name,
+                    "strength": rec_strength,
+                    "triggers": [str(t) for t in triggers[:6]],
+                }
+            )
+    return hits
+
+
 def _build_workflow_and_lora_context(
     *,
     model_family: str,
@@ -236,8 +465,9 @@ def _build_workflow_and_lora_context(
     profiles: Any,
     comfy_client: Any,
     requested_loras: Any = None,
+    recipe_data: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """读取绑定工作流（底模/预置槽位/内置LoRA）与相关LoRA元数据摘要。"""
+    """读取绑定工作流（底模/预置槽位/内置LoRA）、可选配方覆写与相关LoRA元数据摘要。"""
     lines: list[str] = []
     meta_summary: dict[str, Any] = {
         "workflow": "",
@@ -247,8 +477,36 @@ def _build_workflow_and_lora_context(
         "preset_quality": False,
         "preset_negative": False,
         "preset_artist": "",
+        "recipe": "",
     }
     preset_loras: list[dict[str, Any]] = []
+    if isinstance(recipe_data, dict) and recipe_data:
+        r_name = str(recipe_data.get("name") or recipe_data.get("id") or "").strip()
+        r_defaults = recipe_data.get("defaults") or {}
+        if r_name:
+            meta_summary["recipe"] = r_name
+            lines.append(f"- Target Saved Recipe: {r_name}")
+        if r_defaults.get("model"):
+            meta_summary["model"] = str(r_defaults["model"])
+            lines.append(f"- Recipe Override Model: {r_defaults['model']}")
+        if r_defaults.get("artist"):
+            meta_summary["preset_artist"] = str(r_defaults["artist"])[:120]
+            lines.append(f"- Recipe Preset Artist Base: {str(r_defaults['artist'])[:120]}")
+        if r_defaults.get("quality"):
+            meta_summary["preset_quality"] = True
+            lines.append(
+                f"- Recipe Preset Quality: ALREADY POPULATED ({str(r_defaults['quality'])[:120]}) — do NOT repeat quality buzzwords."
+            )
+        if r_defaults.get("negative"):
+            meta_summary["preset_negative"] = True
+            lines.append(
+                f"- Recipe Preset Negative: ALREADY POPULATED ({str(r_defaults['negative'])[:120]}) — keep 'negative' incremental/empty."
+            )
+        if r_defaults.get("trigger_words"):
+            lines.append(f"- Recipe Preset Triggers: {r_defaults['trigger_words']}")
+        if isinstance(r_defaults.get("loras"), list):
+            preset_loras = list(r_defaults["loras"])
+
     fam = families.get(model_family) if (families is not None and model_family) else None
 
     if fam is not None:
@@ -291,18 +549,18 @@ def _build_workflow_and_lora_context(
                 if quality_val:
                     meta_summary["preset_quality"] = True
                     lines.append(
-                        f"- Workflow Preset Quality Slot: ALREADY POPULATED ({quality_val[:120]}) — do NOT repeat quality buzzwords in positive."
+                        f"- Workflow Preset Quality Slot: ALREADY POPULATED ({quality_val[:400]}) — do NOT repeat quality buzzwords in positive."
                     )
                 neg_val = _read_slot_text(wf, slots, "negative")
                 if neg_val:
                     meta_summary["preset_negative"] = True
                     lines.append(
-                        f"- Workflow Preset Negative Slot: ALREADY POPULATED ({neg_val[:120]}) — keep 'negative' incremental/empty unless scene needs exclusions."
+                        f"- Workflow Preset Negative Slot: ALREADY POPULATED ({neg_val[:400]}) — keep 'negative' incremental/empty unless scene needs exclusions."
                     )
                 artist_val = _read_slot_text(wf, slots, "artist")
                 if artist_val:
-                    meta_summary["preset_artist"] = artist_val[:120]
-                    lines.append(f"- Workflow Preset Artist Base: {artist_val[:120]}")
+                    meta_summary["preset_artist"] = artist_val[:400]
+                    lines.append(f"- Workflow Preset Artist Base: {artist_val[:400]}")
                 preset_loras = list(values.get("loras") or [])
                 meta_summary["preset_loras"] = [str(x.get("name") or "") for x in preset_loras if x.get("name")]
 
@@ -337,25 +595,102 @@ def _build_workflow_and_lora_context(
         tw = info.get("trusted_trigger_words") or info.get("trigger_words") or []
         if tw:
             bits.append("triggers=" + ", ".join(str(w) for w in tw))
+        tips = info.get("usage_tips")
+        if isinstance(tips, str):
+            try:
+                tips = json.loads(tips)
+            except ValueError:
+                tips = None
+        if isinstance(tips, dict) and tips.get("strength") not in (None, ""):
+            bits.append(f"recommended_strength={tips['strength']}")
         cats = info.get("categories") or []
         if cats:
             bits.append("categories=" + ",".join(str(c) for c in cats))
         note = str(info.get("notes") or info.get("description") or "").strip()
         if note:
-            bits.append("note=" + (note[:260] + "…" if len(note) > 260 else note))
+            bits.append("note=" + (note[:500] + "…" if len(note) > 500 else note))
         return f"- {prefix}: {label}" + (f" | {' | '.join(bits)}" if bits else "")
 
+    extra_trusted_triggers: list[str] = []
     for item in preset_loras:
         if item.get("name"):
             lines.append(_format_lora_line("Workflow Built-in LoRA", item))
     for item in extra_loras:
         lines.append(_format_lora_line("Requested Active LoRA", item))
+        info = lora_meta_map.get(item["name"]) or {}
+        for tw in (info.get("trusted_trigger_words") or ()):
+            s = str(tw).strip()
+            if s and s not in extra_trusted_triggers:
+                extra_trusted_triggers.append(s)
+    meta_summary["extra_lora_triggers"] = extra_trusted_triggers
 
     return "\n".join(lines), meta_summary
 
 
+_CJK_SPAN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]{2,}")
+_EN_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _extract_candidate_keys(idea: str, exact_index: dict[str, list[dict]]) -> list[tuple[int, str]]:
+    """O(|idea|) 探测角色索引，彻底避免遍历数万角色键并动态编译正则。"""
+    hits: dict[str, int] = {}
+    idea_lower = idea.casefold()
+    idea_norm = normalize_name(idea)
+
+    # 1) CJK 子串探测（长度 2..10，涵盖绝大多数中文/日文角色名与昵称）
+    for span in _CJK_SPAN_RE.findall(idea_lower):
+        n = len(span)
+        max_len = min(n, 10)
+        for length in range(max_len, 1, -1):
+            for start in range(n - length + 1):
+                sub = span[start : start + length]
+                for probe in (sub, normalize_name(sub)):
+                    if probe in exact_index:
+                        hits[probe] = max(hits.get(probe, 0), len(probe))
+
+    # 2) 英文/数字词 1..4-gram 探测（同时检查下划线与空格形式）
+    words = _EN_WORD_RE.findall(idea_lower)
+    wn = len(words)
+    for start in range(wn):
+        for span_len in range(1, min(5, wn - start + 1)):
+            phrase_space = " ".join(words[start : start + span_len])
+            if len(phrase_space) < 4:
+                continue
+            phrase_under = "_".join(words[start : start + span_len])
+            for probe in (phrase_under, phrase_space, normalize_name(phrase_under)):
+                if probe in exact_index:
+                    hits[probe] = max(hits.get(probe, 0), len(probe))
+
+    # 3) 整句直接命中检查（如用户直接输入单角色名）
+    if len(idea_norm) >= 2 and idea_norm in exact_index:
+        hits[idea_norm] = max(hits.get(idea_norm, 0), len(idea_norm))
+
+    return sorted(((length, key) for key, length in hits.items()), reverse=True)
+
+
+def _pick_best_entry(entries: list[dict], idea_lower: str) -> dict | None:
+    """单条目直接返回；多条目按作品线索或最短规范主词条择优。"""
+    if not entries:
+        return None
+    if len(entries) == 1:
+        return entries[0]
+    # 若 idea 提及了某个候选的作品名或括号后缀，优先命中它
+    for entry in entries:
+        tag = str(entry.get("tag") or "")
+        if "_(" in tag:
+            series = tag.split("_(", 1)[1].rstrip(")").replace("_", " ").casefold()
+            if series and series in idea_lower:
+                return entry
+        cp = str(entry.get("copyright") or "").replace("_", " ").casefold()
+        if cp and cp in idea_lower:
+            return entry
+    # 否则优先选择不带服装后缀、长度最短的主角色 tag
+    ranked = sorted(entries, key=lambda e: (len(str(e.get("tag") or "")), str(e.get("tag") or "")))
+    return ranked[0]
+
+
 async def _build_character_context(idea: str, character_lookup: Any) -> tuple[str, list[str]]:
-    """当 idea 提及已知角色名时，自动注入本地核验外观与防误判结构提示。"""
+    """当 idea 提及已知角色名时，以 O(|idea|) 查表自动注入核验外观与防串衣规则。"""
     if character_lookup is None or not idea:
         return "", []
     try:
@@ -371,60 +706,54 @@ async def _build_character_context(idea: str, character_lookup: Any) -> tuple[st
     if not isinstance(exact_index, dict) or not exact_index:
         return "", []
 
-    idea_norm = normalize_name(idea)
-    idea_raw_lower = idea.casefold()
-    candidates: list[tuple[int, str]] = []
-    # 扫描 idea 中出现的已知角色名/中文别名（仅限长度 >= 2 的 CJK 名或词边界匹配的 >= 4 英文名）
-    for key, entries in exact_index.items():
-        if not key or not entries or len(entries) != 1:
-            continue
-        has_cjk = bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", key))
-        if has_cjk:
-            if len(key) < 2:
-                continue
-            if key in idea_raw_lower or key in idea_norm:
-                candidates.append((len(key), key))
-        else:
-            if len(key) < 4:
-                continue
-            spaced = key.replace("_", " ")
-            if re.search(rf"(?<![a-z0-9]){re.escape(spaced)}(?![a-z0-9])", idea_raw_lower):
-                candidates.append((len(key), key))
-
+    idea_lower = idea.casefold()
+    candidates = _extract_candidate_keys(idea, exact_index)
     if not candidates:
         return "", []
-    candidates.sort(reverse=True)
 
-    blocks: list[str] = []
-    matched_tags: list[str] = []
+    # 去重提取最多 2 个不重叠的角色
+    chosen: list[tuple[str, str]] = []
     seen_tags: set[str] = set()
+    used_keys: list[str] = []
     for _, key in candidates:
-        if len(matched_tags) >= 2:
+        if len(chosen) >= 2:
             break
-        entries = exact_index.get(key) or []
-        if len(entries) != 1:
+        # 若该 key 是已选更长 key 的子串，跳过（避免如 "雷电将军" 同时命中 "雷电"）
+        if any(key in longer for longer in used_keys):
             continue
-        tag = str(entries[0].get("tag") or "")
+        entries = exact_index.get(key) or []
+        picked = _pick_best_entry(entries, idea_lower)
+        if not picked:
+            continue
+        tag = str(picked.get("tag") or "")
         if not tag or tag in seen_tags:
             continue
+        seen_tags.add(tag)
+        used_keys.append(key)
+        chosen.append((key, tag))
+
+    async def _fetch_one(key: str, tag: str) -> tuple[str, str] | None:
+        # 多条目时直接用规范 tag 查精确外观，单条目用 key 查
+        query = tag if len(exact_index.get(key) or []) > 1 else key
         try:
             resolved = await asyncio.wait_for(
-                character_lookup.lookup(key, limit=1, include_appearance=True),
+                character_lookup.lookup(query, limit=1, include_appearance=True),
                 timeout=4.0,
             )
         except Exception:
-            continue
+            return None
         matches = resolved.get("matches") or []
         if not (resolved.get("exact") and resolved.get("total") == 1 and matches):
-            continue
-        seen_tags.add(tag)
-        matched_tags.append(tag)
-        formatted = format_character_result(resolved)
-        cleaned_lines = [
-            line for line in formatted.splitlines()
-            if not line.startswith("样例标签可能含默认服饰")
-        ]
-        blocks.append("\n".join(cleaned_lines))
+            return None
+        return tag, format_character_result(resolved)
+
+    fetched = await asyncio.gather(*(_fetch_one(k, t) for k, t in chosen), return_exceptions=True)
+    blocks: list[str] = []
+    matched_tags: list[str] = []
+    for item in fetched:
+        if isinstance(item, tuple):
+            matched_tags.append(item[0])
+            blocks.append(item[1])
 
     return "\n\n".join(blocks), matched_tags
 
@@ -436,17 +765,24 @@ def resolve_optimizer_engine(
     language: str = "auto",
     families: Any = None,
 ) -> str:
-    """将模型家族与 style 映射为优化引擎：anima / moss / natural_zh / natural_en。"""
+    """将模型家族与 style 映射为优化引擎：anima / sdxl_booru / moss / flux / natural_zh / natural_en。"""
     fam = str(model_family or "").strip().lower()
     st = str(style or "auto").strip().lower()
     lang = str(language or "auto").strip().lower()
 
+    is_sdxl_like = any(tok in fam for tok in ("illustrious", "noob", "pony", "sdxl", "sd15"))
+    is_flux_like = any(tok in fam for tok in ("flux", "chroma", "hidream", "zimage", "z-image"))
+
     if st == "danbooru":
-        return "anima"
+        return "sdxl_booru" if is_sdxl_like else "anima"
     if "moss" in fam:
         return "moss"
     if "qwen" in fam:
         return "natural_zh" if lang in {"auto", "zh", "cn"} else "natural_en"
+    if is_flux_like:
+        return "flux"
+    if is_sdxl_like:
+        return "sdxl_booru"
     if "anima" in fam:
         return "anima"
     if families is not None and fam:
@@ -466,6 +802,10 @@ def _system_prompt_for_engine(engine: str, override: str = "") -> str:
         return override.strip()
     if engine == "moss":
         return _MOSS_SYSTEM
+    if engine == "sdxl_booru":
+        return _SDXL_BOORU_SYSTEM
+    if engine == "flux":
+        return _FLUX_SYSTEM
     if engine == "natural_zh":
         return _NATURAL_ZH_SYSTEM
     if engine == "natural_en":
@@ -500,21 +840,34 @@ def _parse_json_object(raw_text: str) -> dict[str, Any]:
     return {"trigger": "", "artist": "", "positive": text, "negative": "", "size": ""}
 
 
-def _clean_danbooru_positive(text: str) -> str:
+def _clean_danbooru_positive(text: str, *, preserve_tokens: set[str] | None = None) -> str:
     cleaned = clean_nai_syntax(text)
     if not cleaned:
         return ""
+    preserved = {tok.strip().casefold() for tok in (preserve_tokens or set()) if tok and tok.strip()}
     parts = [part.strip() for part in cleaned.split(",") if part.strip()]
     kept: list[str] = []
     seen: set[str] = set()
     for part in parts:
-        norm = re.sub(r"\s+", " ", part.replace("_", " ")).strip()
+        raw_part = re.sub(r"\s+", " ", part).strip()
+        raw_key = raw_part.casefold()
+        # 保护 score_9 / score_8_up、@画师词及显式 LoRA 触发词，不替换其中的下划线
+        if (
+            re.match(r"^score_\d+(?:_up)?$", raw_key)
+            or raw_part.startswith("@")
+            or raw_key in preserved
+        ):
+            if raw_key not in seen:
+                seen.add(raw_key)
+                kept.append(raw_part)
+            continue
+        norm = re.sub(r"\s+", " ", raw_part.replace("_", " ")).strip()
         key = norm.casefold()
         if key in _EMPTY_BUZZWORDS:
             continue
         if key not in seen:
             seen.add(key)
-            kept.append(norm if not re.match(r"^score_\d", key) else part.strip())
+            kept.append(norm)
     return ", ".join(kept) if kept else cleaned
 
 
@@ -534,6 +887,8 @@ async def optimize_prompt(
     aspect_hint: str = "",
     focus: str = "",
     loras: Any = None,
+    recipe: str = "",
+    recipe_store: Any = None,
     use_rag: bool = True,
     auto_sync_kb: bool = False,
     families: Any = None,
@@ -557,6 +912,16 @@ async def optimize_prompt(
             "或「AstrBot 全局图片描述模型」，或填写云端直连 API。"
         )
 
+    recipe_data = None
+    if recipe and recipe_store is not None and hasattr(recipe_store, "get"):
+        recipe_data = await asyncio.to_thread(recipe_store.get, str(recipe).strip())
+        if isinstance(recipe_data, dict):
+            if not model_family and recipe_data.get("family"):
+                model_family = str(recipe_data["family"]).strip()
+            r_tw = str((recipe_data.get("defaults") or {}).get("trigger_words") or "").strip()
+            if r_tw and not trigger_words:
+                trigger_words = r_tw
+
     engine = resolve_optimizer_engine(
         model_family=model_family,
         style=style,
@@ -564,31 +929,46 @@ async def optimize_prompt(
         families=families,
     )
 
-    guide_text = _load_family_guide(engine, references_dir=references_dir)
-    wf_context, wf_meta = _build_workflow_and_lora_context(
+    guide_intents = _detect_guide_intents(scene_idea, focus, aspect_hint)
+    guide_text = _load_family_guide(
+        engine,
+        references_dir=references_dir,
+        idea=scene_idea,
+        focus=focus,
+        aspect_hint=aspect_hint,
+    )
+    wf_context, wf_meta = await asyncio.to_thread(
+        _build_workflow_and_lora_context,
         model_family=model_family,
         families=families,
         builder=builder,
         profiles=profiles,
         comfy_client=comfy_client,
         requested_loras=loras,
+        recipe_data=recipe_data,
     )
-    char_context, char_tags = await _build_character_context(scene_idea, character_lookup)
 
-    rag_refs: dict[str, list[dict[str, Any]]] = {"lexicon": [], "tags": []}
-    rag_status = "disabled"
-    if use_rag and kb is not None:
+    async def _run_rag() -> tuple[dict[str, list[dict[str, Any]]], str]:
+        if not (use_rag and kb is not None):
+            return {"lexicon": [], "tags": []}, "disabled"
         if kb.exists():
-            rag_refs = await asyncio.to_thread(kb.rag_lookup, scene_idea)
-            rag_status = "ready"
-        else:
-            if auto_sync_kb and hasattr(kb, "start_background_sync"):
-                kb.start_background_sync()
-            rag_status = "syncing" if (hasattr(kb, "is_syncing") and kb.is_syncing()) else "not_built"
+            return await asyncio.to_thread(kb.rag_lookup, scene_idea), "ready"
+        if auto_sync_kb and hasattr(kb, "start_background_sync"):
+            kb.start_background_sync()
+        status = "syncing" if (hasattr(kb, "is_syncing") and kb.is_syncing()) else "not_built"
+        return {"lexicon": [], "tags": []}, status
+
+    (char_context, char_tags), (rag_refs, rag_status) = await asyncio.gather(
+        _build_character_context(scene_idea, character_lookup),
+        _run_rag(),
+    )
 
     rag_lines: list[str] = []
     for item in rag_refs.get("lexicon") or []:
-        rag_lines.append(f"- {item['zh']} => {item['tags']}")
+        line = f"- {item['zh']} => {item['tags']}"
+        if item.get("negative"):
+            line += f" (avoid: {item['negative']})"
+        rag_lines.append(line)
     if rag_refs.get("tags"):
         rag_lines.append(
             "- Verified Danbooru tags: "
@@ -605,9 +985,12 @@ async def optimize_prompt(
         user_parts.append(f"Model Family: {model_family}")
     if aspect_hint:
         user_parts.append(f"Aspect / Framing Hint: {aspect_hint}")
-    if trigger_words:
+    effective_triggers = trigger_words
+    if not effective_triggers and wf_meta.get("extra_lora_triggers"):
+        effective_triggers = ", ".join(wf_meta["extra_lora_triggers"])
+    if effective_triggers:
         user_parts.append(
-            f"Active LoRA / Character Trigger Words (preserve verbatim in 'trigger', do not invent extra triggers): {trigger_words}"
+            f"Active LoRA / Character Trigger Words (preserve verbatim in 'trigger', do not invent extra triggers): {effective_triggers}"
         )
     if artist_hint:
         user_parts.append(f"Requested Artist / Style Hint: {artist_hint}")
@@ -620,16 +1003,19 @@ async def optimize_prompt(
     if wf_context:
         user_parts.append(f"\nWorkflow & LoRA Context:\n{wf_context}")
     if char_context:
-        user_parts.append(f"\nVerified Character Reference (preserve appearance & anatomy rules strictly):\n{char_context}")
+        user_parts.append(
+            "\nVerified Character Reference (strictly preserve intrinsic identity traits such as hair/eyes/ears/tail/horns; "
+            "ONLY apply default outfit tags if the user did NOT specify an alternate outfit/costume):\n"
+            f"{char_context}"
+        )
     user_parts.append(f"\nScene Request:\n{scene_idea}")
     if rag_block:
         user_parts.append(rag_block)
 
-    system_prompt = _system_prompt_for_engine(
-        engine,
-        override=system_prompt_override or getattr(client, "system_prompt_override", ""),
-    )
-    if guide_text and not (system_prompt_override or getattr(client, "system_prompt_override", "")):
+    # 绝不从共享 Vision 客户端继承 interrogate_system_prompt，避免看图反推模板误覆写优化子代理
+    explicit_override = str(system_prompt_override or "").strip()
+    system_prompt = _system_prompt_for_engine(engine, override=explicit_override)
+    if guide_text and not explicit_override:
         system_prompt = f"{system_prompt}\n\n=== Model Family Practical Guide ===\n{guide_text}"
     user_prompt = "\n".join(user_parts)
 
@@ -638,31 +1024,44 @@ async def optimize_prompt(
         user_prompt=user_prompt,
         json_mode=True,
         temperature=temperature,
-        max_tokens=1100,
+        max_tokens=1600,
     )
     parsed = _parse_json_object(raw_text)
 
+    preserve_tokens = {
+        tok.strip() for tok in str(effective_triggers or "").split(",") if tok.strip()
+    }
     positive = str(parsed.get("positive") or "").strip()
-    if engine == "anima":
-        positive = _clean_danbooru_positive(positive)
+    if engine in {"anima", "sdxl_booru"}:
+        positive = _clean_danbooru_positive(positive, preserve_tokens=preserve_tokens)
     else:
-        positive = clean_nai_syntax(positive)
+        positive = clean_nai_syntax(positive, preserve_newlines=True)
     if not positive:
         raise RuntimeError("提示词优化子代理未返回有效的正向提示词。")
 
     negative = clean_nai_syntax(str(parsed.get("negative") or "").strip())
     trigger = str(parsed.get("trigger") or "").strip()
-    if trigger_words and not trigger:
-        trigger = str(trigger_words).strip()
+    if effective_triggers and not trigger:
+        trigger = str(effective_triggers).strip()
     artist = str(parsed.get("artist") or "").strip()
     if not artist_hint:
         # 严守用户底味：未明确要求换画师时，不让子代理擅自塞入陌生画师
         artist = ""
     size = _normalize_size(parsed.get("size"))
 
+    active_lora_names = set(wf_meta.get("preset_loras") or []) | set(wf_meta.get("extra_loras") or [])
+    suggested_loras = _suggest_character_loras(
+        char_tags=char_tags,
+        model_family=model_family,
+        comfy_client=comfy_client,
+        already_active=active_lora_names,
+    )
+
     injected = {
         "guide": bool(guide_text),
+        "guide_segments": list(guide_intents) if guide_text else [],
         "workflow": wf_meta.get("workflow") or "",
+        "recipe": wf_meta.get("recipe") or "",
         "base_model": wf_meta.get("model") or "",
         "loras": len(wf_meta.get("preset_loras") or []) + len(wf_meta.get("extra_loras") or []),
         "characters": char_tags,
@@ -679,6 +1078,7 @@ async def optimize_prompt(
         "trigger": trigger,
         "artist": artist,
         "size": size,
+        "suggested_loras": suggested_loras,
         "rag_refs": rag_refs,
         "injected": injected,
     }
@@ -699,6 +1099,17 @@ def format_optimize_prompt_result(result: dict[str, Any]) -> str:
         lines.append(f"增量 negative：{result['negative']}")
     if result.get("size"):
         lines.append(f"建议画幅 size：{result['size']}")
+    suggested = result.get("suggested_loras") or []
+    if suggested:
+        lora_bits: list[str] = []
+        for item in suggested[:3]:
+            label = item["name"]
+            if item.get("strength") not in (None, ""):
+                label += f" (建议权重 {item['strength']})"
+            if item.get("triggers"):
+                label += f" [触发词: {', '.join(item['triggers'])}]"
+            lora_bits.append(label)
+        lines.append("匹配已安装兼容 LoRA（可选挂载）：" + "；".join(lora_bits))
     rag = result.get("rag_refs") or {}
     lex_count = len(rag.get("lexicon") or [])
     tag_count = len(rag.get("tags") or [])
@@ -706,6 +1117,8 @@ def format_optimize_prompt_result(result: dict[str, Any]) -> str:
     ctx_bits: list[str] = []
     if injected.get("guide"):
         ctx_bits.append(f"家族指南({engine})")
+    if injected.get("recipe"):
+        ctx_bits.append(f"配方({injected['recipe']})")
     if injected.get("workflow"):
         wf_label = injected["workflow"]
         if injected.get("base_model"):

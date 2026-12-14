@@ -98,6 +98,18 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
                     "items": {"type": "string"},
                     "description": "多图工作流使用本插件回执路径或 AstrBot data/temp 消息图片路径数组，最多与工作流参考图输入数相同",
                 },
+                "negative": {
+                    "type": "string",
+                    "description": "可选增量负向排除词（仅工作流映射 negative 槽位时生效）",
+                },
+                "denoise": {
+                    "type": "number",
+                    "description": "可选重绘/编辑幅度（0.05–1.0；仅工作流映射采样器时生效）",
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "可选复现种子；省略随机",
+                },
             },
             "required": ["prompt"],
         }
@@ -178,7 +190,9 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
                 return "编辑失败：请从可用 edit_workflow 中选择一个编辑路由：" + "、".join(available)
         edit_route = workflows.get(route_name)
         if edit_route is None or not edit_route.workflow:
-            return f"编辑失败：编辑路由「{route_name or '(未指定)'}」没有可用工作流；请在 Workflow Studio 中绑定编辑工作流。"
+            available = "、".join(workflows.names())
+            hint = f" 可用编辑路由：{available}。" if available else " 请在 Workflow Studio 中绑定编辑工作流。"
+            return f"编辑失败：编辑路由「{route_name or '(未指定)'}」不可用。{hint}"
         try:
             wf = self.builder.load_template(edit_route.workflow)
         except (FileNotFoundError, ValueError) as e:
@@ -296,8 +310,21 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
             and (dimensions_provided or (resolution_provided and not slots.get("resolution")))
         ):
             effective_custom_size = True
-        seed = random.randint(0, 2**31 - 1) if slots.get("sampler") or slots.get("sampler_2") else None
-        apply_values = {"prompt": prompt, "seed": seed}
+        seed_raw = kwargs.get("seed")
+        if seed_raw not in (None, ""):
+            try:
+                seed = int(seed_raw)
+            except (TypeError, ValueError):
+                return "编辑失败：seed 必须是整数。"
+        else:
+            seed = random.randint(0, 2**31 - 1) if slots.get("sampler") or slots.get("sampler_2") else None
+        apply_values: dict = {"prompt": prompt, "seed": seed}
+        if slots.get("negative") and kwargs.get("negative") not in (None, ""):
+            apply_values["negative"] = str(kwargs["negative"])
+        if slots.get("sampler") or slots.get("sampler_2"):
+            for opt_key in ("denoise", "steps", "cfg"):
+                if kwargs.get(opt_key) not in (None, ""):
+                    apply_values[opt_key] = kwargs[opt_key]
         if slots.get("source_images"):
             apply_values["source_images"] = uploads
         else:
@@ -317,8 +344,10 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
             )
         except (TypeError, ValueError) as e:
             return f"编辑失败：工作流节点映射无效（{e}）。"
-        for index, (filename, content) in enumerate(zip(uploads, contents)):
-            upload_name, upload_error = await self.client.upload_image(filename, content)
+        upload_results = await asyncio.gather(
+            *(self.client.upload_image(filename, content) for filename, content in zip(uploads, contents))
+        )
+        for index, (upload_name, upload_error) in enumerate(upload_results):
             if upload_error or not upload_name:
                 return f"编辑失败：上传第 {index + 1} 张来源图片失败（{upload_error or 'ComfyUI 未返回文件名'}）。"
             uploads[index] = upload_name

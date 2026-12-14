@@ -214,7 +214,7 @@ class VisionInterrogateClient:
         mime = image_media_type(image_bytes, filename)
         if not mime.startswith("image/"):
             mime = "image/png"
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        b64 = await asyncio.to_thread(lambda: base64.b64encode(image_bytes).decode("ascii"))
         image_url_obj: dict[str, Any] = {"url": f"data:{mime};base64,{b64}"}
         if self.image_detail:
             image_url_obj["detail"] = self.image_detail
@@ -234,6 +234,7 @@ class VisionInterrogateClient:
         body: dict[str, Any] = {
             "model": self.api_model,
             "messages": messages,
+            "max_tokens": 1500,
         }
         if self.thinking_effort:
             body["reasoning_effort"] = self.thinking_effort
@@ -241,9 +242,14 @@ class VisionInterrogateClient:
         endpoint = self._direct_endpoint()
         headers = self._direct_headers()
         last_error: Exception | None = None
+        stripped_reasoning = False
         for attempt in range(self.max_retries):
             try:
                 resp = await self.http.post(endpoint, headers=headers, json=body)
+                if resp.status_code == 400 and "reasoning_effort" in body and not stripped_reasoning:
+                    body = {k: v for k, v in body.items() if k != "reasoning_effort"}
+                    stripped_reasoning = True
+                    resp = await self.http.post(endpoint, headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
                 text = _extract_openai_content(data)
@@ -258,7 +264,8 @@ class VisionInterrogateClient:
                 last_error = exc
                 if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
                     break
-            await asyncio.sleep(self.retry_delay * (2**attempt))
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(self.retry_delay * (2**attempt))
         raise RuntimeError(f"直连视觉 API 调用失败（{self.api_model}）: {last_error}") from last_error
 
     async def _call_astrbot_provider(
@@ -281,12 +288,15 @@ class VisionInterrogateClient:
                 logger.info(f"[ComfyUIDirect] 提示词反推切换回落视觉模型: {provider_id}")
             for attempt in range(self.max_retries):
                 try:
-                    resp = await self.astrbot_context.llm_generate(
-                        chat_provider_id=provider_id,
-                        prompt=user_prompt,
-                        system_prompt=system_prompt or None,
-                        image_urls=[image_ref],
-                        **extra_kwargs,
+                    resp = await asyncio.wait_for(
+                        self.astrbot_context.llm_generate(
+                            chat_provider_id=provider_id,
+                            prompt=user_prompt,
+                            system_prompt=system_prompt or None,
+                            image_urls=[image_ref],
+                            **extra_kwargs,
+                        ),
+                        timeout=self.timeout,
                     )
                     text = _clean_text(getattr(resp, "completion_text", "")) if resp else ""
                     if text:
@@ -305,7 +315,8 @@ class VisionInterrogateClient:
                     last_error = exc
                     if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
                         break
-                await asyncio.sleep(self.retry_delay * (2**attempt))
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (2**attempt))
         if isinstance(last_error, VisionRefusalError):
             raise last_error
         raise RuntimeError(
@@ -355,7 +366,8 @@ class VisionInterrogateClient:
                 mime = image_media_type(image_bytes, filename)
                 if not mime.startswith("image/"):
                     mime = "image/png"
-                image_ref = f"data:{mime};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+                b64_img = await asyncio.to_thread(lambda: base64.b64encode(image_bytes).decode("ascii"))
+                image_ref = f"data:{mime};base64,{b64_img}"
             try:
                 return await self._call_astrbot_provider(
                     provider_ids,
@@ -401,9 +413,14 @@ class VisionInterrogateClient:
         endpoint = self._direct_endpoint()
         headers = self._direct_headers()
         last_error: Exception | None = None
+        stripped_reasoning = False
         for attempt in range(self.max_retries):
             try:
                 resp = await self.http.post(endpoint, headers=headers, json=body)
+                if resp.status_code == 400 and "reasoning_effort" in body and not stripped_reasoning:
+                    body = {k: v for k, v in body.items() if k != "reasoning_effort"}
+                    stripped_reasoning = True
+                    resp = await self.http.post(endpoint, headers=headers, json=body)
                 resp.raise_for_status()
                 data = resp.json()
                 text = _extract_openai_content(data)
@@ -418,7 +435,8 @@ class VisionInterrogateClient:
                 last_error = exc
                 if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
                     break
-            await asyncio.sleep(self.retry_delay * (2**attempt))
+            if attempt < self.max_retries - 1:
+                await asyncio.sleep(self.retry_delay * (2**attempt))
         raise RuntimeError(f"直连文本 API 调用失败（{self.api_model}）: {last_error}") from last_error
 
     async def _call_astrbot_text(
@@ -440,11 +458,14 @@ class VisionInterrogateClient:
                 logger.info(f"[ComfyUIDirect] 提示词优化切换回落模型: {provider_id}")
             for attempt in range(self.max_retries):
                 try:
-                    resp = await self.astrbot_context.llm_generate(
-                        chat_provider_id=provider_id,
-                        prompt=user_prompt,
-                        system_prompt=system_prompt or None,
-                        **extra_kwargs,
+                    resp = await asyncio.wait_for(
+                        self.astrbot_context.llm_generate(
+                            chat_provider_id=provider_id,
+                            prompt=user_prompt,
+                            system_prompt=system_prompt or None,
+                            **extra_kwargs,
+                        ),
+                        timeout=self.timeout,
                     )
                     text = _clean_text(getattr(resp, "completion_text", "")) if resp else ""
                     if text:
@@ -463,7 +484,8 @@ class VisionInterrogateClient:
                     last_error = exc
                     if not _is_retryable_error(exc) or attempt >= self.max_retries - 1:
                         break
-                await asyncio.sleep(self.retry_delay * (2**attempt))
+                if attempt < self.max_retries - 1:
+                    await asyncio.sleep(self.retry_delay * (2**attempt))
         if isinstance(last_error, VisionRefusalError):
             raise last_error
         raise RuntimeError(

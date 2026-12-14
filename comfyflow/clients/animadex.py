@@ -125,10 +125,12 @@ class AnimaDexClient:
             pass
 
     async def _request(self, method: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        """发送一次 JSON-RPC 请求；会话失效时自动重连重试一次。"""
+        """发送一次 JSON-RPC 请求；会话初始化加锁，业务 HTTP 请求并发无锁执行。"""
         for attempt in range(2):
             if self._session_id is None:
-                await self._initialize()
+                async with self._lock:
+                    if self._session_id is None:
+                        await self._initialize()
             client = await self._ensure_client()
             body: dict[str, Any] = {"jsonrpc": "2.0", "id": "req", "method": method}
             if params is not None:
@@ -160,8 +162,7 @@ class AnimaDexClient:
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         """调用 MCP 工具，返回文本结果。失败返回空串。"""
         try:
-            async with self._lock:
-                messages = await self._request("tools/call", {"name": name, "arguments": arguments or {}})
+            messages = await self._request("tools/call", {"name": name, "arguments": arguments or {}})
             text = _extract_text(messages)
             if not text:
                 # 尝试拿 structuredContent

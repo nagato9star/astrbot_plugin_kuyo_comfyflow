@@ -148,9 +148,14 @@ def _event_scope(context: ContextWrapper[AstrAgentContext]) -> str:
 def _remember_prompt_id(
     shared: dict, context: ContextWrapper[AstrAgentContext], prompt_id: str
 ) -> None:
-    """Keep the most recent task per conversation, not one global task."""
+    """Keep the most recent task per conversation (bounded LRU), not one global task."""
     by_scope = shared.setdefault("last_prompt_ids", {})
-    by_scope[_event_scope(context)] = str(prompt_id)
+    scope = _event_scope(context)
+    by_scope.pop(scope, None)
+    by_scope[scope] = str(prompt_id)
+    if len(by_scope) > 256:
+        for old_scope in list(by_scope)[:-256]:
+            by_scope.pop(old_scope, None)
     mark_task_reply(context, shared)
 
 
@@ -160,7 +165,13 @@ def _last_prompt_id(shared: dict, context: ContextWrapper[AstrAgentContext]) -> 
 
 
 def _remember_image_path(shared: dict, context: ContextWrapper[AstrAgentContext], path: Path) -> None:
-    shared.setdefault("last_image_paths", {})[_event_scope(context)] = str(path)
+    by_scope = shared.setdefault("last_image_paths", {})
+    scope = _event_scope(context)
+    by_scope.pop(scope, None)
+    by_scope[scope] = str(path)
+    if len(by_scope) > 256:
+        for old_scope in list(by_scope)[:-256]:
+            by_scope.pop(old_scope, None)
 
 
 async def _enqueue_generation(shared: dict, context, workflow: dict, history: dict,

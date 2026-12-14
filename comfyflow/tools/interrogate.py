@@ -28,9 +28,10 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
 
     name: str = "comfyui_reverse_prompt"
     description: str = (
-        "提示词副代理：兼顾「提示词优化」(mode=optimize 或填 idea) 与「图片反推/成图复盘」(mode=reverse)。"
+        "提示词副代理：兼顾「提示词优化」(mode=optimize 或填 idea)、「图片反推」(mode=reverse) 与「成图视觉审图复盘」(mode=critique)。"
         "优化模式调用云端副代理+本地二次元词库，返回结构化提示词供你审阅后再传给 comfyui_draw；"
-        "反推模式优先直读 PNG 元数据，未命中或 read_metadata=false 时走云端 VLM。"
+        "反推模式优先直读 PNG 元数据，未命中或 read_metadata=false 时走云端 VLM；"
+        "复盘模式直接由 VLM 诊断构图、光影、画风与瑕疵并给出改图/重绘建议。"
     )
     parameters: dict = Field(
         default_factory=lambda: {
@@ -38,8 +39,8 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["auto", "optimize", "reverse"],
-                    "description": "optimize=优化文字想法；reverse=反推图片；auto=填 idea 走优化，否则反推",
+                    "enum": ["auto", "optimize", "reverse", "critique"],
+                    "description": "optimize=优化文字想法；reverse=反推图片提示词；critique=视觉审图诊断瑕疵；auto=填 idea 走优化，否则反推",
                 },
                 "idea": {
                     "type": "string",
@@ -67,6 +68,10 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
                     "type": "array",
                     "description": "优化模式（可选）：拟挂载的 LoRA 列表或文件名，用于注入触发词与用法备注",
                     "items": {"type": "string"},
+                },
+                "recipe": {
+                    "type": "string",
+                    "description": "优化模式（可选）：准备配合 comfyui_recipe_draw 使用的已保存配方名，自动注入配方底模/LoRA/画师底味上下文",
                 },
                 "artist_hint": {
                     "type": "string",
@@ -113,6 +118,7 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
     profiles: Any = None
     comfy_client: Any = None
     character_lookup: Any = None
+    recipe_store: Any = None
 
     def refresh_schema(self) -> None:
         family_prop = self.parameters["properties"]["model_family"]
@@ -151,6 +157,8 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
                 aspect_hint=aspect_hint,
                 focus=focus,
                 loras=kwargs.get("loras"),
+                recipe=str(kwargs.get("recipe") or "").strip(),
+                recipe_store=self.recipe_store,
                 use_rag=use_rag,
                 auto_sync_kb=self.auto_sync_db,
                 families=self.families,
@@ -170,8 +178,8 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs: Any) -> str:
         mode = str(kwargs.get("mode") or "auto").strip().lower()
-        if mode not in {"auto", "optimize", "reverse"}:
-            return "调用失败：mode 仅支持 auto、optimize 或 reverse。"
+        if mode not in {"auto", "optimize", "reverse", "critique"}:
+            return "调用失败：mode 仅支持 auto、optimize、reverse 或 critique。"
 
         has_idea = bool(str(kwargs.get("idea") or kwargs.get("prompt") or "").strip())
         if mode == "optimize" or (mode == "auto" and has_idea):
@@ -196,11 +204,15 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
             return f"反推失败：读取来源图片失败（{exc}）。"
 
         style = str(kwargs.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural"}:
-            return "反推失败：style 仅支持 auto、danbooru 或 natural。"
+        if mode == "critique":
+            style = "critique"
+            read_metadata = False
+        else:
+            if style not in {"auto", "danbooru", "natural", "critique"}:
+                return "反推失败：style 仅支持 auto、danbooru、natural 或 critique。"
+            read_metadata = _as_bool(kwargs.get("read_metadata", True), default=True)
         model_family = str(kwargs.get("model_family") or "").strip()
         focus = str(kwargs.get("focus") or "").strip()
-        read_metadata = _as_bool(kwargs.get("read_metadata", True), default=True)
 
         try:
             result = await reverse_prompt(

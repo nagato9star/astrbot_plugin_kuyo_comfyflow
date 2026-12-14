@@ -6,7 +6,7 @@ import copy
 import hashlib
 from typing import Any
 
-from ..workflows.slots import SLOT_ROLES, node_matches_slot, node_options_for_slot, parse_node_option
+from ..workflows.slots import SLOT_ROLES, list_nodes, node_matches_slot, node_options_for_slot, parse_node_option
 
 
 _WORKFLOW_TEMPLATE_PREFIX = "local_workflow_"
@@ -76,6 +76,7 @@ def refresh_config_options(config: Any, builder: Any, store: Any) -> None:
             continue
         template_key = _WORKFLOW_TEMPLATE_PREFIX + hashlib.sha1(name.encode("utf-8")).hexdigest()[:12]
         items = {"workflow": {"type": "string", "default": name, "invisible": True}}
+        wf_nodes = list_nodes(workflow)
         for role, _label in SLOT_ROLES:
             if role not in mapping_items:
                 continue
@@ -93,7 +94,7 @@ def refresh_config_options(config: Any, builder: Any, store: Any) -> None:
                 if node_matches_slot(node, role)
             }
             options = [""] + [
-                label for label in node_options_for_slot(workflow, role)[1:]
+                label for label in node_options_for_slot(workflow, role, nodes=wf_nodes)[1:]
                 if parse_node_option(label) in candidate_ids | selected
             ]
             options.extend(f"{nid} — 节点不存在" for nid in sorted(selected) if nid and nid not in workflow)

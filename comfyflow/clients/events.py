@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from collections import OrderedDict
 
@@ -18,6 +19,7 @@ class ExecutionEvents:
         self.request_timeout = request_timeout
         self.signals: dict[str, asyncio.Event] = {}
         self.states: OrderedDict[str, dict] = OrderedDict()
+        self.connected = False
         self.task = asyncio.create_task(self._listen())
 
     def handle(self, message: dict) -> None:
@@ -61,18 +63,25 @@ class ExecutionEvents:
                             self.url, params={"clientId": self.client_id}, heartbeat=20
                         )
                     async with socket:
-                        delay = 1
-                        async for message in socket:
-                            if message.type == aiohttp.WSMsgType.TEXT:
-                                try:
-                                    self.handle(json.loads(message.data))
-                                except (ValueError, TypeError, AttributeError):
-                                    continue
-                            elif message.type in {
-                                aiohttp.WSMsgType.ERROR,
-                                aiohttp.WSMsgType.CLOSED,
-                            }:
-                                break
+                        self.connected = True
+                        connected_at = time.monotonic()
+                        try:
+                            async for message in socket:
+                                if message.type == aiohttp.WSMsgType.TEXT:
+                                    try:
+                                        self.handle(json.loads(message.data))
+                                    except (ValueError, TypeError, AttributeError):
+                                        continue
+                                elif message.type in {
+                                    aiohttp.WSMsgType.ERROR,
+                                    aiohttp.WSMsgType.CLOSED,
+                                }:
+                                    break
+                        finally:
+                            self.connected = False
+                            # 仅在稳定连接超过 5 秒后重置退避，避免服务端秒断触发 1s 重连风暴
+                            if time.monotonic() - connected_at >= 5.0:
+                                delay = 1
                 except (aiohttp.ClientError, OSError, TimeoutError):
                     pass
                 await asyncio.sleep(delay)
@@ -101,6 +110,7 @@ class ExecutionEvents:
         self.signals.pop(pid, None)
 
     async def close(self) -> None:
+        self.connected = False
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
         self.signals.clear()

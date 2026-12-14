@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import json
 import os
 import time
@@ -37,6 +38,36 @@ LABELS = {
 }
 
 
+async def _resolve_persona_compat(
+    persona_manager: Any,
+    *,
+    umo: str,
+    conversation_persona_id: str | None,
+    platform_name: str,
+    provider_settings: dict,
+) -> Any:
+    """兼容 AstrBot 4.16-4.29（4 参数 / 4 元组）与 4.30+（2 参数 / 3 元组）。"""
+    fn = persona_manager.resolve_selected_persona
+    try:
+        params = inspect.signature(fn).parameters
+        accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        accepts_varkw = True
+
+    kwargs: dict[str, Any] = {"umo": umo, "platform_name": platform_name}
+    if accepts_varkw or "conversation_persona_id" in params:
+        kwargs["conversation_persona_id"] = conversation_persona_id
+    if accepts_varkw or "provider_settings" in params:
+        kwargs["provider_settings"] = provider_settings
+    result = await fn(**kwargs)
+    if isinstance(result, tuple) and len(result) >= 2:
+        return result[1]
+    return result
+
+
 class GenerationQueue:
     def __init__(
         self,
@@ -63,7 +94,8 @@ class GenerationQueue:
         self.sequence = 0
         self.pending: asyncio.Queue[str] = asyncio.Queue()
         self.mutation_lock = asyncio.Lock()
-        self.delivery_slots = asyncio.Semaphore(2)
+        self.delivery_slots = asyncio.Semaphore(4)
+        self.llm_reply_slots = asyncio.Semaphore(2)
         self.tasks: set[asyncio.Task] = set()
         self.delivering: set[str] = set()
         self.events: dict[str, Any] = {}
@@ -116,17 +148,20 @@ class GenerationQueue:
 
     async def _persist(self) -> None:
         # Called under mutation_lock. One atomic replacement for the complete registry.
-        payload = json.dumps(
-            {"sequence": self.sequence, "jobs": self.jobs}, ensure_ascii=False, indent=2
-        )
-        task = asyncio.create_task(asyncio.to_thread(self._write_state, payload))
+        snapshot = {"sequence": self.sequence, "jobs": self.jobs}
+        task = asyncio.create_task(asyncio.to_thread(self._write_state, snapshot))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             await task  # Complete publication before unloading or another mutation.
             raise
 
-    def _write_state(self, payload: str) -> None:
+    def _write_state(self, snapshot: dict | str) -> None:
+        payload = (
+            snapshot
+            if isinstance(snapshot, str)
+            else json.dumps(snapshot, ensure_ascii=False, indent=2)
+        )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.path.with_suffix(".tmp")
         with temporary.open("w", encoding="utf-8") as file:
@@ -137,6 +172,8 @@ class GenerationQueue:
 
     async def _update(self, job: dict, **changes) -> None:
         async with self.mutation_lock:
+            if changes.get("state") in TERMINAL and "workflow" not in changes:
+                changes["workflow"] = {}
             job.update(changes, updated_at=time.time())
             await self._persist()
 
@@ -485,27 +522,44 @@ class GenerationQueue:
                     break
                 # 后端仍在排队、执行或暂时不可达时，继续跟踪原任务。
                 await asyncio.sleep(1)
-        for image in job["images"][len(job["paths"]) :]:
-            filename = str(image.get("filename") or "")
-            if not filename:
-                raise ValueError("输出图片缺少文件名。")
-            content = None
-            for attempt in range(3):
-                content = await self.client.download_image(
-                    filename,
-                    image.get("subfolder", ""),
-                    image_type=image.get("type", "output"),
+        pending_images = list(job["images"][len(job["paths"]) :])
+        if pending_images:
+            sem = asyncio.Semaphore(4)
+
+            async def _download_and_save(image: dict) -> str:
+                filename = str(image.get("filename") or "")
+                if not filename:
+                    raise ValueError("输出图片缺少文件名。")
+                content = None
+                async with sem:
+                    for attempt in range(3):
+                        content = await self.client.download_image(
+                            filename,
+                            image.get("subfolder", ""),
+                            image_type=image.get("type", "output"),
+                        )
+                        if content:
+                            break
+                        if attempt < 2:
+                            await asyncio.sleep(attempt + 1)
+                if not content:
+                    raise RuntimeError(f"图片已生成但下载失败（{filename}）。")
+                path = await asyncio.to_thread(
+                    save_image, self.output_dir, filename, content
                 )
-                if content:
-                    break
-                if attempt < 2:
-                    await asyncio.sleep(attempt + 1)
-            if not content:
-                raise RuntimeError(f"图片已生成但下载失败（{filename}）。")
-            path = await asyncio.to_thread(
-                save_image, self.output_dir, filename, content
-            )
-            await self._update(job, paths=[*job["paths"], str(path)])
+                return str(path)
+
+            # 先下载第一张作为连通性探针（单图直接完成；若服务不可达则快速失败不放大重试），
+            # 多图批次的其余图片再并发下载落盘。
+            first_path = await _download_and_save(pending_images[0])
+            if len(pending_images) == 1:
+                await self._update(job, paths=[*job["paths"], first_path])
+            else:
+                await self._update(job, paths=[*job["paths"], first_path])
+                rest_paths = await asyncio.gather(
+                    *(_download_and_save(image) for image in pending_images[1:])
+                )
+                await self._update(job, paths=[*job["paths"], *rest_paths])
         history = {
             **job["history"],
             "prompt_id": pid,
@@ -577,13 +631,18 @@ class GenerationQueue:
         config = event.config
         settings = config.get("provider_settings") or {}
         persona_manager = self.context.persona_manager
-        _, persona, _, _ = await persona_manager.resolve_selected_persona(
+        persona = await _resolve_persona_compat(
+            persona_manager,
             umo=job["umo"],
             conversation_persona_id=conversation.persona_id if conversation else None,
             platform_name=job.get("platform_name", job["umo"].split(":", 1)[0]),
             provider_settings=settings,
         )
-        system = (persona or {}).get("prompt", "")
+        system = (
+            persona.get("prompt", "")
+            if isinstance(persona, dict)
+            else str(getattr(persona, "prompt", "") or "")
+        )
         # 临时通知指令放在末尾事件消息，保留人格与历史消息的稳定前缀。
         prompt = completion_prompt(summary)
         request = ProviderRequest(
@@ -676,9 +735,10 @@ class GenerationQueue:
                                                        for item in self.jobs.values() if item["umo"] == job["umo"]])
                 with capture_completion_sends(self.context, event):
                     try:
-                        response = await asyncio.wait_for(
-                            self._reply(job, summary, event), self.llm_timeout
-                        )
+                        async with self.llm_reply_slots:
+                            response = await asyncio.wait_for(
+                                self._reply(job, summary, event), self.llm_timeout
+                            )
                     except Exception as error:
                         detail = str(error) or type(error).__name__
                         logger.warning(
@@ -703,10 +763,11 @@ class GenerationQueue:
                 logger.info(f"[ComfyUIDirect] 任务 {job['id']} 完成通知处理结束：{outcome}，"
                             f"来源={'LLM' if from_llm else '任务结果'}，送达文本={len(text)} 字符。")
                 if text and job.get("cid"):
+                    clean_summary = hide_task_ids(summary, [job.get("prompt_id", "")])
                     job["history_pair"] = [
                         {
                             "role": "user",
-                            "content": "[ComfyUI 后台任务事件]\n" + summary,
+                            "content": "[ComfyUI 后台任务事件]\n" + clean_summary,
                         },
                         {"role": "assistant", "content": text},
                     ]
@@ -743,3 +804,4 @@ class GenerationQueue:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.events.clear()
         self.turns.clear()
+        self.session_locks.clear()

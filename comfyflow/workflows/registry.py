@@ -282,6 +282,8 @@ class WorkflowProfileStore:
     def __init__(self, data_dir: Path, configured: Any = None) -> None:
         self.path = data_dir / "workflow_profiles.json"
         self._configured = self._parse_configured(configured)
+        self._cache_stamp: tuple[int, int] | None = None
+        self._cache_data: dict[str, dict] | None = None
 
     @staticmethod
     def _parse_configured(raw: Any) -> dict[str, dict[str, Any]]:
@@ -376,8 +378,14 @@ class WorkflowProfileStore:
 
     def _read(self) -> dict[str, dict]:
         if not self.path.is_file():
+            self._cache_stamp = None
+            self._cache_data = None
             return {}
         try:
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            if self._cache_stamp == stamp and self._cache_data is not None:
+                return dict(self._cache_data)
             payload = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"[ComfyUIDirect] 读取工作流槽位档案失败: {e}")
@@ -385,7 +393,10 @@ class WorkflowProfileStore:
         profiles = payload.get("profiles") if isinstance(payload, dict) else None
         if not isinstance(profiles, dict):
             profiles = payload if isinstance(payload, dict) else {}
-        return {str(k): v for k, v in profiles.items() if isinstance(v, dict)}
+        parsed = {str(k): v for k, v in profiles.items() if isinstance(v, dict)}
+        self._cache_stamp = stamp
+        self._cache_data = parsed
+        return dict(parsed)
 
     def _write(self, profiles: dict[str, dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -393,6 +404,8 @@ class WorkflowProfileStore:
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(self.path)
+        self._cache_stamp = None
+        self._cache_data = None
 
     def get(self, workflow: str) -> dict | None:
         data = self._read().get(str(workflow or "").strip())

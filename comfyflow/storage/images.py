@@ -31,29 +31,43 @@ def save_image(root: Path, filename: str, content: bytes) -> Path:
     suffix = Path(str(filename).replace("\\", "/")).suffix.lower()
     if suffix not in _IMAGE_SUFFIXES:
         suffix = ".png"
-    with _LOCK:
-        root = root.resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(content).hexdigest()
-        target = root / (digest + suffix)
-        if target.is_symlink():
-            raise ValueError("缓存目标不能为符号链接")
-        if (
-            target.is_file()
-            and hashlib.sha256(target.read_bytes()).hexdigest() == digest
-        ):
-            target.touch()
-            return target
-        fd, name = tempfile.mkstemp(dir=root, suffix=".tmp")
+    # SHA-256 哈希计算移出全局锁外，避免多线程保存大图互相串行阻塞
+    digest = hashlib.sha256(content).hexdigest()
+    root_resolved = root.resolve()
+    root_resolved.mkdir(parents=True, exist_ok=True)
+    target = root_resolved / (digest + suffix)
+
+    # 锁外预校验已存在文件的哈希，避免持锁读大图，同时防御同长度文件损坏
+    reusable = False
+    if target.is_file() and not target.is_symlink():
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
+            if target.stat().st_size == len(content):
+                reusable = hashlib.sha256(target.read_bytes()).hexdigest() == digest
+        except OSError:
+            reusable = False
+
+    if reusable:
+        with _LOCK:
+            if target.is_symlink():
+                raise ValueError("缓存目标不能为符号链接")
+            if target.is_file():
+                target.touch()
+                return target
+
+    # 临时文件落盘与 fsync 也在锁外执行，仅在最终原子替换时持锁
+    fd, name = tempfile.mkstemp(dir=root_resolved, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with _LOCK:
+            if target.is_symlink():
+                raise ValueError("缓存目标不能为符号链接")
             os.replace(name, target)
-        finally:
-            Path(name).unlink(missing_ok=True)
-        return target
+    finally:
+        Path(name).unlink(missing_ok=True)
+    return target
 
 
 def manage_cache(

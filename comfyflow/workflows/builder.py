@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -66,6 +67,7 @@ class WorkflowBuilder:
         self._skill_ref_dir = plugin_dir.parent.parent / "skills" / "anima-comfyui" / "references"
         self._custom_dir = custom_dir
         self.default_workflow = default_workflow
+        self._file_cache: dict[str, tuple[int, int, dict]] = {}
 
     def custom_dir(self) -> Path:
         """自定义模板目录（WebUI 保存的工作流放这里），自动创建。"""
@@ -252,8 +254,23 @@ class WorkflowBuilder:
                 logger.warning(f"[ComfyUIDirect] 工作流已删除，画布快照清理失败 {ui_path}: {exc}")
 
     def _load(self, path: Path) -> dict:
+        try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            key = str(path)
+            cached = self._file_cache.get(key)
+            if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
+                return copy.deepcopy(cached[2])
+        except OSError:
+            stamp = None
+            key = str(path)
         with path.open(encoding="utf-8-sig") as stream:
-            return json.load(stream)
+            data = json.load(stream)
+        if stamp is not None and isinstance(data, dict):
+            if len(self._file_cache) >= 64:
+                self._file_cache.pop(next(iter(self._file_cache)))
+            self._file_cache[key] = (stamp[0], stamp[1], copy.deepcopy(data))
+        return data
 
     @staticmethod
     def drop_ui_nodes(wf: dict, drop_nodes: list[str] | tuple[str, ...] = ANIMA_DROP_NODES) -> dict:

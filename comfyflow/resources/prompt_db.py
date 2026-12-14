@@ -49,28 +49,60 @@ STOP_WORDS_ZH = {
 }
 
 
-def clean_nai_syntax(text: str) -> str:
-    """清理 NovelAI 权重语法（如 1.2::tag::、{{tag}}），返回干净词条。"""
-    s = re.sub(r"-?\d+(?:\.\d+)?::(.*?)::", r"\1", str(text or ""))
+def clean_nai_syntax(text: str, *, preserve_newlines: bool = False) -> str:
+    """清理 NovelAI 权重语法（如 1.2::tag::、{{tag}}），返回干净词条。
+
+    当 ``preserve_newlines=True`` 时，保留单个 JSON 大括号与真实换行符，
+    避免破坏 MOSS ``<|tag|>`` 多行分块、图内文字换行与原生 Layout JSON。
+    """
+    raw = str(text or "")
+    if preserve_newlines:
+        stripped = raw.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                if isinstance(json.loads(stripped), dict):
+                    return stripped
+            except ValueError:
+                pass
+        s = re.sub(r"-?\d+(?:\.\d+)?::(.*?)::", r"\1", raw)
+        while "{{" in s or "}}" in s:
+            s = s.replace("{{", "").replace("}}", "")
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in s.splitlines()]
+        out: list[str] = []
+        for line in lines:
+            if not line and out and not out[-1]:
+                continue
+            out.append(line)
+        return "\n".join(out).strip()
+
+    s = re.sub(r"-?\d+(?:\.\d+)?::(.*?)::", r"\1", raw)
     s = s.replace("{{", "").replace("}}", "").replace("{", "").replace("}", "")
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _download_file(urls: str | tuple[str, ...], dest: Path, force: bool = False, timeout: int = 30) -> Path:
+def _download_file(
+    urls: str | tuple[str, ...],
+    dest: Path,
+    force: bool = False,
+    timeout: int = 30,
+    client: httpx.Client | None = None,
+) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and dest.stat().st_size > 100:
         return dest
     candidates = (urls,) if isinstance(urls, str) else tuple(urls)
     last_exc: Exception | None = None
-    with httpx.Client(
+    own_client = client is None
+    active_client = client or httpx.Client(
         timeout=httpx.Timeout(timeout),
         headers={"User-Agent": UA},
         follow_redirects=True,
         trust_env=True,
-    ) as client:
+    )
+    try:
         for url in candidates:
             try:
-                resp = client.get(url)
+                resp = active_client.get(url)
                 resp.raise_for_status()
                 raw = resp.content
                 if not raw:
@@ -82,6 +114,9 @@ def _download_file(urls: str | tuple[str, ...], dest: Path, force: bool = False,
             except Exception as exc:
                 last_exc = exc
                 continue
+    finally:
+        if own_client:
+            active_client.close()
     if dest.exists() and dest.stat().st_size > 100:
         return dest
     raise RuntimeError(f"下载失败 {candidates[0]}: {last_exc}")
@@ -126,6 +161,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE VIRTUAL TABLE IF NOT EXISTS artists_fts USING fts5(
             name_plain, tag, content='artists', content_rowid='id', tokenize='unicode61'
         );
+        CREATE INDEX IF NOT EXISTS idx_tags_post_count ON tags(post_count DESC);
+        CREATE INDEX IF NOT EXISTS idx_artists_rank ON artists(rank_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_lexicon_zh ON lexicon(zh);
+        CREATE INDEX IF NOT EXISTS idx_lexicon_codex ON lexicon(codex);
         """
     )
     conn.commit()
@@ -185,12 +224,17 @@ def import_danbooru(conn: sqlite3.Connection, path: Path) -> int:
     return len(rows)
 
 
-def import_lexicon(conn: sqlite3.Connection, data_dir: Path, force: bool = False) -> int:
+def import_lexicon(
+    conn: sqlite3.Connection,
+    data_dir: Path,
+    force: bool = False,
+    client: httpx.Client | None = None,
+) -> int:
     rows: list[tuple[str, str, str, str, str, str, str]] = []
     for cid, remote_id in CODEX_SOURCES:
         dest = data_dir / "codex" / f"{remote_id}.json"
         try:
-            _download_file(f"{CODEX_BASE}{remote_id}.json", dest, force=force)
+            _download_file(f"{CODEX_BASE}{remote_id}.json", dest, force=force, client=client)
             data = json.loads(dest.read_text(encoding="utf-8"))
             for e in data.get("entries") or []:
                 zh = str(e.get("title") or "").strip()
@@ -227,9 +271,12 @@ class PromptKnowledgeBase:
         self.syncing: bool = False
         self.last_error: str = ""
 
-    def _connect(self) -> sqlite3.Connection:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path))
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        if readonly:
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5.0)
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -241,20 +288,32 @@ class PromptKnowledgeBase:
             return True
         return self._bg_task is not None and not self._bg_task.done()
 
+    async def close(self) -> None:
+        if self._bg_task is not None and not self._bg_task.done():
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._bg_task = None
+
     def stats(self) -> dict[str, Any]:
+        empty = {
+            "ready": False,
+            "db_path": str(self.db_path),
+            "artists": 0,
+            "tags": 0,
+            "lexicon": 0,
+            "syncing": self.is_syncing(),
+            "last_error": self.last_error,
+        }
         if not self.exists():
-            return {
-                "ready": False,
-                "db_path": str(self.db_path),
-                "artists": 0,
-                "tags": 0,
-                "lexicon": 0,
-                "syncing": self.is_syncing(),
-                "last_error": self.last_error,
-            }
-        conn = self._connect()
+            return empty
         try:
-            init_schema(conn)
+            conn = self._connect(readonly=True)
+        except sqlite3.OperationalError:
+            return empty
+        try:
             artists = conn.execute("SELECT COUNT(*) FROM artists").fetchone()[0]
             tags = conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0]
             lexicon = conn.execute("SELECT COUNT(*) FROM lexicon").fetchone()[0]
@@ -267,6 +326,8 @@ class PromptKnowledgeBase:
                 "syncing": self.is_syncing(),
                 "last_error": self.last_error,
             }
+        except sqlite3.OperationalError:
+            return empty
         finally:
             conn.close()
 
@@ -282,26 +343,38 @@ class PromptKnowledgeBase:
             conn = self._connect()
             try:
                 init_schema(conn)
-                try:
-                    artist_file = _download_file(
-                        ARTIST_URLS, self.raw_dir / "Anima2B_Artist_Index_59k.txt", force=force
-                    )
-                    n_artists = import_artists(conn, artist_file)
-                except Exception as exc:
-                    errors.append(f"artists: {exc}")
+                with httpx.Client(
+                    timeout=httpx.Timeout(30),
+                    headers={"User-Agent": UA},
+                    follow_redirects=True,
+                    trust_env=True,
+                ) as http_client:
+                    try:
+                        artist_file = _download_file(
+                            ARTIST_URLS,
+                            self.raw_dir / "Anima2B_Artist_Index_59k.txt",
+                            force=force,
+                            client=http_client,
+                        )
+                        n_artists = import_artists(conn, artist_file)
+                    except Exception as exc:
+                        errors.append(f"artists: {exc}")
 
-                try:
-                    danbooru_file = _download_file(
-                        DANBOORU_URLS, self.raw_dir / "danbooru.csv", force=force
-                    )
-                    n_tags = import_danbooru(conn, danbooru_file)
-                except Exception as exc:
-                    errors.append(f"danbooru: {exc}")
+                    try:
+                        danbooru_file = _download_file(
+                            DANBOORU_URLS,
+                            self.raw_dir / "danbooru.csv",
+                            force=force,
+                            client=http_client,
+                        )
+                        n_tags = import_danbooru(conn, danbooru_file)
+                    except Exception as exc:
+                        errors.append(f"danbooru: {exc}")
 
-                try:
-                    n_lex = import_lexicon(conn, self.raw_dir, force=force)
-                except Exception as exc:
-                    errors.append(f"lexicon: {exc}")
+                    try:
+                        n_lex = import_lexicon(conn, self.raw_dir, force=force, client=http_client)
+                    except Exception as exc:
+                        errors.append(f"lexicon: {exc}")
 
                 ready = bool(n_artists or n_tags or n_lex)
                 if errors:
@@ -320,8 +393,7 @@ class PromptKnowledgeBase:
                 conn.close()
                 self.syncing = False
 
-    async def ensure_ready(self, *, force: bool = False) -> dict[str, Any]:
-        """按需异步构建本地词库；并发调用共享同一次同步任务。"""
+    async def _run_sync(self, force: bool) -> dict[str, Any]:
         if not force:
             st = await asyncio.to_thread(self.stats)
             if st.get("ready"):
@@ -338,21 +410,33 @@ class PromptKnowledgeBase:
             logger.warning(f"[ComfyUIDirect] 本地提示词词库同步失败（将仅用家族指南）: {exc}")
             return await asyncio.to_thread(self.stats)
 
+    async def ensure_ready(self, *, force: bool = False) -> dict[str, Any]:
+        """按需异步构建本地词库；并发调用共享同一次同步任务（Singleflight）。"""
+        if self._bg_task is not None and not self._bg_task.done():
+            return await asyncio.shield(self._bg_task)
+        if not force:
+            st = await asyncio.to_thread(self.stats)
+            if st.get("ready"):
+                return st
+        task = asyncio.create_task(self._run_sync(force))
+        self._bg_task = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._bg_task is task and task.done():
+                self._bg_task = None
+
     def start_background_sync(self, *, force: bool = False) -> asyncio.Task[dict[str, Any]] | None:
         """在后台异步构建 prompt_studio.db（不阻塞启动或对话）。"""
         if not force and self.exists():
-            try:
-                if self.stats().get("ready"):
-                    return None
-            except Exception:
-                pass
+            return None
         if self._bg_task is not None and not self._bg_task.done():
             return self._bg_task
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-        self._bg_task = loop.create_task(self.ensure_ready(force=force))
+        self._bg_task = loop.create_task(self._run_sync(force))
         return self._bg_task
 
     def search(self, query: str, scope: str = "all", limit: int = 20) -> dict[str, list[dict[str, Any]]]:
@@ -362,7 +446,10 @@ class PromptKnowledgeBase:
         if not self.exists():
             return out
 
-        conn = self._connect()
+        try:
+            conn = self._connect(readonly=True)
+        except sqlite3.OperationalError:
+            return out
         try:
             if scope in ("all", "lexicon"):
                 if q:
@@ -430,11 +517,29 @@ class PromptKnowledgeBase:
             if scope in ("all", "artists"):
                 if q:
                     clean_q = q.lstrip("@").strip()
-                    like = f"%{clean_q}%"
-                    rows = conn.execute(
-                        "SELECT tag, name_plain, rank_order FROM artists WHERE name_plain LIKE ? OR tag LIKE ? ORDER BY rank_order ASC LIMIT ?",
-                        (like, like, limit),
-                    ).fetchall()
+                    rows = []
+                    fts_q = re.sub(r"[^\w\s]", " ", clean_q.replace("_", " ")).strip()
+                    if fts_q and re.search(r"[a-zA-Z0-9]", fts_q):
+                        terms = [f'"{t}"*' for t in fts_q.split() if t]
+                        try:
+                            rows = conn.execute(
+                                """
+                                SELECT a.tag, a.name_plain, a.rank_order
+                                FROM artists_fts f JOIN artists a ON a.id = f.rowid
+                                WHERE artists_fts MATCH ?
+                                ORDER BY a.rank_order ASC
+                                LIMIT ?
+                                """,
+                                (" ".join(terms), limit),
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = []
+                    if not rows:
+                        like = f"%{clean_q}%"
+                        rows = conn.execute(
+                            "SELECT tag, name_plain, rank_order FROM artists WHERE name_plain LIKE ? OR tag LIKE ? ORDER BY rank_order ASC LIMIT ?",
+                            (like, like, limit),
+                        ).fetchall()
                 else:
                     rows = conn.execute(
                         "SELECT tag, name_plain, rank_order FROM artists ORDER BY rank_order ASC LIMIT ?",
@@ -447,31 +552,64 @@ class PromptKnowledgeBase:
             conn.close()
         return out
 
-    def rag_lookup(self, idea: str, limit_lex: int = 10, limit_tags: int = 8) -> dict[str, list[dict[str, Any]]]:
-        """根据中英文画面想法从本地词库召回精准的二次元参考词条。"""
+    def rag_lookup(
+        self,
+        idea: str,
+        limit_lex: int = 10,
+        limit_tags: int = 8,
+        *,
+        allow_nsfw: bool | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """根据中英文画面想法从本地词库召回精准的二次元参考词条（使用 FTS5 与分句均衡抽词）。"""
         text = str(idea or "").strip()
         if not self.exists() or not text:
             return {"lexicon": [], "tags": []}
+
+        if allow_nsfw is None:
+            low = text.casefold()
+            allow_nsfw = bool(
+                re.search(
+                    r"(?:nsfw|r18|r-18|sex|nude|naked|hentai|explicit|ecchi|涩|色情|裸|全裸|做爱|性交|乳|内衣|情趣|足交|口交|后入|丝袜诱惑)",
+                    low,
+                )
+            )
 
         zh_chunks = re.findall(r"[\u4e00-\u9fff]{2,}", text)
         en_words = re.findall(r"[a-zA-Z][a-zA-Z0-9_-]{2,}", text)
 
         tokens: list[str] = []
-        for chunk in zh_chunks:
-            if chunk not in STOP_WORDS_ZH and chunk not in tokens:
-                tokens.append(chunk)
-            if len(chunk) >= 3:
-                for i in range(len(chunk) - 1):
-                    bg = chunk[i : i + 2]
-                    if bg not in STOP_WORDS_ZH and bg not in tokens:
-                        tokens.append(bg)
-        for w in en_words:
-            wl = w.lower()
-            if wl not in tokens:
-                tokens.append(wl)
+        seen_tok: set[str] = set()
 
-        tokens = tokens[:14]
-        conn = self._connect()
+        def _add_tok(tok: str) -> None:
+            if tok and tok not in STOP_WORDS_ZH and tok not in seen_tok:
+                seen_tok.add(tok)
+                tokens.append(tok)
+
+        for chunk in zh_chunks:
+            _add_tok(chunk)
+        per_chunk_bigrams: list[list[str]] = []
+        for chunk in zh_chunks:
+            if len(chunk) >= 3:
+                bgs = [chunk[i : i + 2] for i in range(len(chunk) - 1)]
+                ordered = [bgs[0], bgs[-1], *bgs[1:-1]] if len(bgs) >= 2 else bgs
+                per_chunk_bigrams.append(ordered)
+        max_depth = max((len(x) for x in per_chunk_bigrams), default=0)
+        for depth in range(max_depth):
+            for bgs in per_chunk_bigrams:
+                if depth < len(bgs):
+                    _add_tok(bgs[depth])
+                if len(tokens) >= 16:
+                    break
+            if len(tokens) >= 16:
+                break
+        for w in en_words:
+            _add_tok(w.lower())
+
+        tokens = tokens[:18]
+        try:
+            conn = self._connect(readonly=True)
+        except sqlite3.OperationalError:
+            return {"lexicon": [], "tags": []}
         lex_hits: list[dict[str, Any]] = []
         seen_lex: set[tuple[str, str]] = set()
         tag_hits: list[dict[str, Any]] = []
@@ -482,12 +620,14 @@ class PromptKnowledgeBase:
                 if len(lex_hits) >= limit_lex:
                     break
                 like = f"%{tok}%"
+                rating_clause = "" if allow_nsfw else "AND lower(coalesce(rating, '')) NOT IN ('e', 'explicit', 'r18', 'nsfw')"
                 rows = conn.execute(
-                    """
-                    SELECT codex, zh, tags, path
+                    f"""
+                    SELECT codex, zh, tags, path, negative
                     FROM lexicon
                     WHERE (zh = ? OR zh LIKE ?)
                       AND (path NOT LIKE '角色图鉴%' OR zh = ?)
+                      {rating_clause}
                     ORDER BY
                         CASE WHEN zh = ? THEN 0 WHEN zh LIKE ? THEN 1 ELSE 2 END,
                         CASE WHEN codex IN ('raven', 'composition_style') THEN 0 ELSE 1 END,
@@ -500,24 +640,45 @@ class PromptKnowledgeBase:
                     key = (r["zh"], r["tags"])
                     if key not in seen_lex and len(r["tags"]) <= 160:
                         seen_lex.add(key)
-                        lex_hits.append(
-                            {
-                                "zh": r["zh"],
-                                "tags": clean_nai_syntax(r["tags"]).replace("_", " "),
-                                "path": r["path"],
-                            }
-                        )
+                        item: dict[str, Any] = {
+                            "zh": r["zh"],
+                            "tags": clean_nai_syntax(r["tags"]).replace("_", " "),
+                            "path": r["path"],
+                        }
+                        neg = clean_nai_syntax(r["negative"] or "").replace("_", " ")
+                        if neg:
+                            item["negative"] = neg
+                        lex_hits.append(item)
                         if len(lex_hits) >= limit_lex:
                             break
 
             for w in en_words[:6]:
                 if len(tag_hits) >= limit_tags:
                     break
-                like = f"%{w.replace('_', ' ')}%"
-                rows = conn.execute(
-                    "SELECT tag_spaced, post_count FROM tags WHERE tag_spaced LIKE ? ORDER BY post_count DESC LIMIT 3",
-                    (like,),
-                ).fetchall()
+                clean_w = re.sub(r"[^\w\s]", " ", w.replace("_", " ")).strip()
+                rows = []
+                if clean_w:
+                    terms = [f'"{t}"*' for t in clean_w.split() if t]
+                    if terms:
+                        try:
+                            rows = conn.execute(
+                                """
+                                SELECT t.tag_spaced, t.post_count
+                                FROM tags_fts f JOIN tags t ON t.id = f.rowid
+                                WHERE tags_fts MATCH ?
+                                ORDER BY t.post_count DESC
+                                LIMIT 3
+                                """,
+                                (" ".join(terms),),
+                            ).fetchall()
+                        except sqlite3.OperationalError:
+                            rows = []
+                if not rows:
+                    like = f"{w.replace('_', ' ')}%"
+                    rows = conn.execute(
+                        "SELECT tag_spaced, post_count FROM tags WHERE tag_spaced LIKE ? ORDER BY post_count DESC LIMIT 3",
+                        (like,),
+                    ).fetchall()
                 for r in rows:
                     t = r["tag_spaced"]
                     if t not in seen_tags:
