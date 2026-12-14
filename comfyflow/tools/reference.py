@@ -177,6 +177,22 @@ def _resource_page(client, resources, kind, query="", family="", limit=5, offset
             )
     if offset + limit < len(matches):
         lines.append(f"next_offset={offset + limit}；可进一步用 query 缩小范围。")
+    if query and not include_unknown and canonical_family(family) != "unknown":
+        # 防止新加入且文件名不含家族关键词的 unknown 文件在有部分已归类命中时被静默隐藏
+        shown_names = {name for name, _, _ in matches}
+        hidden_unknown = [
+            name
+            for name, mode, _ in filename_matches(all_names, query, include_near=False)
+            if name not in shown_names
+            and not resource_family(name, meta.get(name), rules, kind)[0]
+        ]
+        if hidden_unknown:
+            preview = "、".join(hidden_unknown[:5])
+            more_hint = f" 等 {len(hidden_unknown)} 项" if len(hidden_unknown) > 5 else ""
+            lines.append(
+                f"另有未归类(unknown)文件包含「{query}」：{preview}{more_hint}；"
+                "若为新导入模型且尚未写入元数据，可传 include_unknown=true 或用完整文件名核实。"
+            )
     if not shown:
         lines.append("无匹配项；可换成单个已核实的名称关键词或完整文件名再查。")
         if canonical_family(family) == "unknown":
@@ -249,6 +265,21 @@ def _all_resource_search(client, resources, query, family="", limit=5, offset=0,
             )
     if offset + limit < len(rows):
         lines.append(f"next_offset={offset + limit}")
+    if query and not include_unknown and canonical_family(family) != "unknown":
+        shown_names = {name for _, name, _, _, _, _ in rows}
+        rules = getattr(client, "resource_family_rules", [])
+        hidden_unknown: list[str] = []
+        for kind, field in (("model", "unet_name"), ("lora", "lora_name")):
+            meta = metadata_for(resources, kind)
+            for name, _, _ in filename_matches(resources.get(field) or [], query, include_near=False):
+                if name not in shown_names and not resource_family(name, meta.get(name), rules, kind)[0]:
+                    hidden_unknown.append(name)
+        if hidden_unknown:
+            preview = "、".join(hidden_unknown[:5])
+            more_hint = f" 等 {len(hidden_unknown)} 项" if len(hidden_unknown) > 5 else ""
+            lines.append(
+                f"另有未归类(unknown)文件包含「{query}」：{preview}{more_hint}；可传 include_unknown=true 查看详情。"
+            )
     if not shown:
         lines.append("无匹配项；可换用文件名片段，或显式查询 model_family=unknown / include_unknown=true。")
         if not family:
@@ -814,6 +845,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         include_unknown = _as_bool(kwargs.get("include_unknown"))
         detailed = _as_bool(kwargs.get("detail"))
         names = None
+        raw_folder_listing = False
         if kind == "folder":
             folder = str(kwargs.get("folder") or "").strip()
             if not folder:
@@ -826,6 +858,10 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             if not folder_kind:
                 return self._file_page(folder, names, query, limit, offset)
             kind = folder_kind
+            # 显式列 ComfyUI 原始目录且未限定 model_family 时，默认展示未归类(unknown)文件，避免隐藏刚拷入的新模型
+            if not family and "include_unknown" not in kwargs:
+                include_unknown = True
+                raw_folder_listing = True
 
         refresh = _as_bool(kwargs.get("refresh"))
         if kind == "model" and not refresh:
@@ -862,6 +898,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
             if names is not None:
                 field = "lora_name" if kind == "lora" else "unet_name"
                 resources = {**resources, field: names}
+            effective_include_unknown = include_unknown
             if kind == "lora":
                 matches = _resource_matches(self.client, resources, kind, query, family, include_unknown)
                 if not matches and family and query and detailed:
@@ -871,7 +908,14 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                         resources["lora_name"] = names
                     matches = _resource_matches(self.client, resources, kind, query, family, include_unknown)
                 if not matches and query and not include_unknown:
-                    matches = _resource_matches(self.client, resources, kind, query, family, include_unknown=True)
+                    # 仅对精确/子串命中回退展示 unknown，避免近邻拼写误匹配；同时把标志传给 _resource_page 防止结果被二次丢弃
+                    fallback = [
+                        row for row in _resource_matches(self.client, resources, kind, query, family, include_unknown=True)
+                        if row[1] in {"exact", "name"}
+                    ]
+                    if fallback:
+                        matches = fallback
+                        effective_include_unknown = True
                 start = page_number(offset)
                 stop = start + max(1, page_number(limit, 5, 10))
                 visible = [name for name, _, _ in matches[start:stop]]
@@ -879,8 +923,11 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                     resources = await self.client.selected_lora_metadata(
                         resources, visible, require_trusted=True, allow_online=False,
                     )
+            if raw_folder_listing and not query and not family:
+                # type=folder 裸列目录且无过滤条件时，直接展示该目录实际文件分页清单（而非仅输出家族数量摘要）
+                return self._file_page(f"目录 {folder}", names or [], query, limit, offset)
             return _resource_page(self.client, resources, kind, query, family,
-                                  limit, offset, include_unknown, detailed, short_model_names=names is None)
+                                  limit, offset, effective_include_unknown, detailed, short_model_names=names is None)
         fields = {"model": ("unet_name", "底模"), "lora": ("lora_name", "LoRA"),
                   "clip": ("clip_name", "CLIP"), "vae": ("vae_name", "VAE"),
                   "embedding": ("embeddings", "Embedding")}
