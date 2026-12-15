@@ -97,6 +97,7 @@ class GenerationQueue:
         self.delivery_slots = asyncio.Semaphore(4)
         self.llm_reply_slots = asyncio.Semaphore(2)
         self.tasks: set[asyncio.Task] = set()
+        self.workers: set[asyncio.Task] = set()
         self.delivering: set[str] = set()
         self.events: dict[str, Any] = {}
         self.turns: dict[int, asyncio.Event] = {}
@@ -116,16 +117,28 @@ class GenerationQueue:
             self.sequence = int(payload["sequence"])
             self.jobs = payload["jobs"]
 
-    def _spawn(self, coroutine) -> None:
+    def _spawn(self, coroutine, *, is_worker: bool = False) -> asyncio.Task:
         task = asyncio.create_task(coroutine)
         self.tasks.add(task)
+        if is_worker:
+            self.workers.add(task)
 
         def finished(task):
             self.tasks.discard(task)
+            if is_worker:
+                self.workers.discard(task)
             if not task.cancelled() and task.exception():
                 logger.error(f"[ComfyUIDirect] 队列后台异常: {task.exception()}")
 
         task.add_done_callback(finished)
+        return task
+
+    def _ensure_workers(self) -> None:
+        if self.closed or not self.started:
+            return
+        alive = sum(1 for task in self.workers if not task.done())
+        for _ in range(max(0, self.concurrency - alive)):
+            self._spawn(self._worker(), is_worker=True)
 
     def begin_turn(self, event) -> None:
         key = id(event)
@@ -147,9 +160,13 @@ class GenerationQueue:
             ready.set()
 
     async def _persist(self) -> None:
-        # Called under mutation_lock. One atomic replacement for the complete registry.
-        snapshot = {"sequence": self.sequence, "jobs": self.jobs}
-        task = asyncio.create_task(asyncio.to_thread(self._write_state, snapshot))
+        # Called under mutation_lock. Serialize on the event loop into an immutable JSON
+        # string before handing off disk I/O to a worker thread, avoiding cross-thread dict
+        # iteration races ("dictionary changed size during iteration").
+        payload = json.dumps(
+            {"sequence": self.sequence, "jobs": self.jobs}, ensure_ascii=False, indent=2
+        )
+        task = asyncio.create_task(asyncio.to_thread(self._write_state, payload))
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -168,7 +185,15 @@ class GenerationQueue:
             file.write(payload)
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, self.path)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, self.path)
+                return
+            except PermissionError:
+                # Windows 上杀软或并发读取可能短暂锁住目标文件，短退避重试
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     async def _update(self, job: dict, **changes) -> None:
         async with self.mutation_lock:
@@ -179,8 +204,13 @@ class GenerationQueue:
 
     async def start(self) -> None:
         async with self.mutation_lock:
-            if self.started or self.closed:
+            if self.closed:
                 return
+            if self.started:
+                self._ensure_workers()
+                return
+            active_ids: list[str] = []
+            deliver_jobs: list[dict] = []
             for job in self.jobs.values():
                 self.shared.setdefault("last_job_ids", {})[job["umo"]] = job["id"]
                 if job.get("prompt_id"):
@@ -198,6 +228,7 @@ class GenerationQueue:
                 if job["state"] == "submitting" and not job.get("prompt_id"):
                     job.update(
                         state="uncertain",
+                        workflow={},
                         error="插件在提交期间退出，任务可能已被 ComfyUI 接收；请检查服务端队列，避免重复生成。",
                     )
                 if job.get("delivery_state") == "sending":
@@ -206,13 +237,16 @@ class GenerationQueue:
                         delivery_error="发送期间插件退出，送达结果待确认；为避免重复发送，未自动重发。",
                     )
                 if job["state"] in ACTIVE:
-                    self.pending.put_nowait(job["id"])
+                    active_ids.append(job["id"])
                 elif job.get("delivery_state", "pending") == "pending":
-                    self._schedule_delivery(job)
+                    deliver_jobs.append(job)
             await self._persist()
             self.started = True
-            for _ in range(self.concurrency):
-                self._spawn(self._worker())
+            for job_id in active_ids:
+                self.pending.put_nowait(job_id)
+            for job in deliver_jobs:
+                self._schedule_delivery(job)
+            self._ensure_workers()
 
     async def enqueue(
         self,
@@ -296,6 +330,7 @@ class GenerationQueue:
                 raise
             self.events[identifier] = (event, self.turns.get(id(event)))
             self.shared.setdefault("last_job_ids", {})[umo] = identifier
+            self._ensure_workers()
             self.pending.put_nowait(identifier)
         return "已加入生成队列，完成后自动发送图片并通知。可以继续聊天，无需轮询。\n" + task_reference(job)
 
@@ -356,7 +391,12 @@ class GenerationQueue:
         if action == "cancel":
             async with self.mutation_lock:
                 if job["state"] == "queued":
-                    job.update(state="cancelled", error="任务在提交前已取消。")
+                    job.update(
+                        state="cancelled",
+                        workflow={},
+                        error="任务在提交前已取消。",
+                        updated_at=time.time(),
+                    )
                     await self._persist()
                 elif job["state"] == "submitting":
                     return "任务正在提交，暂时无法确认取消；请稍后查询。"
@@ -394,6 +434,8 @@ class GenerationQueue:
                         state="cancelled",
                         error="任务已从 ComfyUI 待执行队列移除。",
                     )
+                    if hasattr(self.client, "wake_prompt"):
+                        self.client.wake_prompt(job["prompt_id"])
                     self._schedule_delivery(job)
                 elif job["prompt_id"] in running:
                     if not await self.client.interrupt(prompt_id=job["prompt_id"]):
@@ -409,24 +451,36 @@ class GenerationQueue:
     async def _worker(self) -> None:
         while True:
             identifier = await self.pending.get()
-            job = self.jobs[identifier]
+            job = None
             try:
-                if job["state"] in ACTIVE:
+                job = self.jobs.get(identifier)
+                if job is not None and job["state"] in ACTIVE:
                     await self._generate(job)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 logger.error(f"[ComfyUIDirect] 任务 {identifier} 失败: {error}")
-                await self._update(
-                    job,
-                    state="uncertain"
-                    if job["state"] == "submitting" and not job.get("prompt_id")
-                    else "failed",
-                    error=str(error),
-                )
+                if job is not None:
+                    next_state = (
+                        "uncertain"
+                        if job["state"] == "submitting" and not job.get("prompt_id")
+                        else "failed"
+                    )
+                    try:
+                        await self._update(job, state=next_state, error=str(error))
+                    except Exception as persist_error:
+                        logger.error(
+                            f"[ComfyUIDirect] 任务 {identifier} 失败状态落盘异常: {persist_error}"
+                        )
+                        job.update(
+                            state=next_state,
+                            workflow={},
+                            error=str(error),
+                            updated_at=time.time(),
+                        )
             finally:
                 self.pending.task_done()
-            if job["state"] in TERMINAL:
+            if job is not None and job["state"] in TERMINAL:
                 self._schedule_delivery(job)
 
     async def _generate(self, job: dict) -> None:
@@ -449,10 +503,20 @@ class GenerationQueue:
         pid = job["prompt_id"]
         if job["state"] != "downloading":
             missing_checks = 0
+            wait_fn = self.client.wait_for_history
+            supports_cancel = "cancel_check" in inspect.signature(wait_fn).parameters
+            cancel_check = lambda: job.get("state") == "cancelled"
             while True:
-                entry, error = await self.client.wait_for_history(
-                    pid, timeout=min(30, self.client.timeout)
-                )
+                if supports_cancel:
+                    entry, error = await wait_fn(
+                        pid,
+                        timeout=min(30, self.client.timeout),
+                        cancel_check=cancel_check,
+                    )
+                else:
+                    entry, error = await wait_fn(
+                        pid, timeout=min(30, self.client.timeout)
+                    )
                 if job["state"] == "cancelled":
                     return
                 if entry is None:
@@ -479,9 +543,16 @@ class GenerationQueue:
                         missing_checks = 0
                     if missing_checks >= 2:
                         # 队列快照之后再查历史，覆盖任务刚完成、历史稍晚可见的窗口。
-                        entry, error = await self.client.wait_for_history(
-                            pid, timeout=min(2, self.client.timeout)
-                        )
+                        if supports_cancel:
+                            entry, error = await wait_fn(
+                                pid,
+                                timeout=min(2, self.client.timeout),
+                                cancel_check=cancel_check,
+                            )
+                        else:
+                            entry, error = await wait_fn(
+                                pid, timeout=min(2, self.client.timeout)
+                            )
                         if job["state"] == "cancelled":
                             return
                         if entry is None:
@@ -503,6 +574,9 @@ class GenerationQueue:
                             error=execution_error_message(status, "详见 ComfyUI 日志"),
                         )
                         return
+                    if status.get("completed") is False:
+                        await asyncio.sleep(1)
+                        continue
                     images = [
                         image
                         for output in entry.get("outputs", {}).values()
@@ -712,7 +786,7 @@ class GenerationQueue:
             original = self.events.get(job["id"])
             if original and original[1]:
                 await original[1].wait()
-            async with self.delivery_slots, self._session_guard(job["umo"]):
+            async with self._session_guard(job["umo"]), self.delivery_slots:
                 await self._update(job, delivery_state="sending")
                 for path in job["paths"][job["images_sent"] :]:
                     await self._send(job, MessageChain().file_image(path))
@@ -733,6 +807,7 @@ class GenerationQueue:
                 )
                 event.set_extra("comfyui_backend_ids", [item.get("prompt_id", "")
                                                        for item in self.jobs.values() if item["umo"] == job["umo"]])
+                llm_error: str | None = None
                 with capture_completion_sends(self.context, event):
                     try:
                         async with self.llm_reply_slots:
@@ -745,7 +820,7 @@ class GenerationQueue:
                             f"[ComfyUIDirect] 任务 {job['id']} LLM 通知失败，使用任务结果: {detail}"
                         )
                         response = None
-                        job["llm_error"] = detail
+                        llm_error = detail
                     from_llm = response is not None or bool(event.get_extra("comfyui_completion_text_handled"))
                     if response is None and not event.is_stopped() and not event.get_extra("comfyui_completion_text_handled"):
                         response = LLMResponse(
@@ -762,16 +837,19 @@ class GenerationQueue:
                 outcome = "文本已发送" if text else "回复已被插件处理或清空"
                 logger.info(f"[ComfyUIDirect] 任务 {job['id']} 完成通知处理结束：{outcome}，"
                             f"来源={'LLM' if from_llm else '任务结果'}，送达文本={len(text)} 字符。")
+                sent_updates: dict[str, Any] = {"delivery_state": "sent"}
+                if llm_error is not None:
+                    sent_updates["llm_error"] = llm_error
                 if text and job.get("cid"):
                     clean_summary = hide_task_ids(summary, [job.get("prompt_id", "")])
-                    job["history_pair"] = [
+                    sent_updates["history_pair"] = [
                         {
                             "role": "user",
                             "content": "[ComfyUI 后台任务事件]\n" + clean_summary,
                         },
                         {"role": "assistant", "content": text},
                     ]
-                await self._update(job, delivery_state="sent")
+                await self._update(job, **sent_updates)
                 if job.get("history_pair"):
                     manager = self.context.conversation_manager
                     if await manager.get_curr_conversation_id(job["umo"]) == job["cid"]:
@@ -788,7 +866,17 @@ class GenerationQueue:
             raise
         except Exception as error:
             logger.error(f"[ComfyUIDirect] 任务 {job['id']} 通知失败: {error}")
-            await self._update(job, delivery_state="failed", delivery_error=str(error))
+            try:
+                await self._update(job, delivery_state="failed", delivery_error=str(error))
+            except Exception as persist_error:
+                logger.error(
+                    f"[ComfyUIDirect] 任务 {job['id']} 通知失败状态落盘异常: {persist_error}"
+                )
+                job.update(
+                    delivery_state="failed",
+                    delivery_error=str(error),
+                    updated_at=time.time(),
+                )
         finally:
             if event is not None:
                 event.cleanup_temporary_local_files()
@@ -802,6 +890,7 @@ class GenerationQueue:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.workers.clear()
         self.events.clear()
         self.turns.clear()
         self.session_locks.clear()
