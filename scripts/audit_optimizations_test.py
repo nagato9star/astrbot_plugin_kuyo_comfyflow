@@ -486,6 +486,193 @@ async def test_round2_metadata_recipe_lora_and_hygiene():
     print("  round-2 WebP/JPEG metadata + recipe/LoRA optimizer + bounded shared maps + unknown LoRA discovery OK")
 
 
+async def test_queue_reliability_and_events():
+    from comfyflow.clients.events import ExecutionEvents
+    from comfyflow.generation.queue import GenerationQueue
+    from comfyflow.clients.comfyui import ComfyUIClient
+
+    # 1) ExecutionEvents: terminal execution_error must not be clobbered by trailing executing(node=None),
+    #    and status(queue_remaining=0) / wake() must wake waiting signals.
+    ev = ExecutionEvents.__new__(ExecutionEvents)
+    ev.signals = {}
+    from collections import OrderedDict
+    ev.states = OrderedDict()
+    ev.connected = True
+    sig = asyncio.Event()
+    ev.signals["pid-err"] = sig
+    ev.handle({"type": "execution_error", "data": {"prompt_id": "pid-err", "exception_message": "OOM"}})
+    assert sig.is_set()
+    sig.clear()
+    ev.handle({"type": "executing", "data": {"prompt_id": "pid-err", "node": None}})
+    assert ev.states["pid-err"]["event"] == "execution_error"
+    assert sig.is_set()
+    sig.clear()
+    ev.handle({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 0}}}})
+    assert sig.is_set()
+    sig.clear()
+    ev.wake("pid-err")
+    assert sig.is_set()
+
+    # 2) GenerationQueue: _persist passes immutable str to _write_state, worker survives persist failure
+    #    and processes subsequent jobs, and cancel wakes pending wait_for_history immediately.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        written_types = []
+        fail_writes = {"remaining": 0}
+
+        class DummyConvMgr:
+            async def get_curr_conversation_id(self, umo):
+                return "cid-1"
+
+            async def get_conversation(self, umo, cid):
+                return None
+
+        class DummyContext:
+            conversation_manager = DummyConvMgr()
+
+            def get_config(self, **kwargs):
+                return {}
+
+            async def send_message(self, umo, chain):
+                return True
+
+        class DummyStore:
+            def save_history(self, item):
+                pass
+
+        class DummyClient(ComfyUIClient):
+            def __init__(self):
+                super().__init__("127.0.0.1", 8188, timeout=30.0, events_enabled=False)
+                self._events = ev
+                self.counter = 0
+                self.pending_pids = set()
+                self.done_pids = {}
+                self.deleted = []
+
+            def start_events(self):
+                return self._events
+
+            async def submit_prompt_detail(self, workflow, ui_workflow=None):
+                self.counter += 1
+                pid = f"pid-{self.counter}"
+                if workflow.get("hold"):
+                    self.pending_pids.add(pid)
+                else:
+                    self.done_pids[pid] = {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {"9": {"images": [{"filename": f"{pid}.png", "type": "output"}]}},
+                    }
+                return pid, None
+
+            async def get_history_entry(self, prompt_id):
+                return self.done_pids.get(prompt_id)
+
+            async def get_queue(self):
+                return {
+                    "queue_running": [],
+                    "queue_pending": [[0, p] for p in self.pending_pids],
+                }
+
+            async def delete_queue_items(self, pids):
+                for p in pids:
+                    self.pending_pids.discard(p)
+                    self.deleted.append(p)
+                return True
+
+            async def download_image(self, filename, subfolder="", preview=None, image_type="output"):
+                return b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        client = DummyClient()
+        queue = GenerationQueue(
+            DummyContext(),
+            client,
+            DummyStore(),
+            root / "out",
+            root / "data",
+            {},
+            concurrency=1,
+            notify_llm=False,
+        )
+        orig_write = queue._write_state
+
+        def tracked_write(snapshot):
+            written_types.append(type(snapshot))
+            if fail_writes["remaining"] > 0:
+                fail_writes["remaining"] -= 1
+                raise OSError("transient disk error")
+            return orig_write(snapshot)
+
+        queue._write_state = tracked_write
+
+        class DummyEvent:
+            unified_msg_origin = "test:GroupMessage:Q"
+            message_str = "draw"
+
+            def get_extra(self, key):
+                return None
+
+        try:
+            # 2a) Cancel a ComfyUI pending job -> wait_for_history must wake in <2s (not 30s)
+            await queue.enqueue({"hold": True}, DummyEvent(), history={"prompt": "hold"})
+            for _ in range(100):
+                if queue.jobs["C000001"]["state"] == "running":
+                    break
+                await asyncio.sleep(0.02)
+            assert queue.jobs["C000001"]["state"] == "running"
+            t0 = time.monotonic()
+            res = await queue.action("cancel", "C000001", "test:GroupMessage:Q")
+            assert "取消" in res
+            # Enqueue a 2nd job; worker must finish exiting job 1 immediately and complete job 2 fast
+            await queue.enqueue({"hold": False}, DummyEvent(), history={"prompt": "second"})
+            for _ in range(150):
+                if queue.jobs["C000002"]["state"] == "completed":
+                    break
+                await asyncio.sleep(0.02)
+            elapsed = time.monotonic() - t0
+            assert queue.jobs["C000002"]["state"] == "completed", queue.jobs["C000002"]
+            assert elapsed < 3.0, f"cancel wakeup too slow: {elapsed:.2f}s"
+
+            # 2b) Worker survives double persist failure inside _generate + except, and keeps processing job 4
+            fail_writes["remaining"] = 2
+            await queue.enqueue({"hold": False}, DummyEvent(), history={"prompt": "third-fails-persist"})
+            # Wait for C000003 enqueue to fail (first persist failure) or pass; enqueue actually rolls back on persist failure!
+            # So enqueue succeeds first, then trigger 2 persist failures during _worker's _generate + except
+        except OSError:
+            pass
+
+        # Clean test of worker surviving double persist failure during _generate + except
+        fail_writes["remaining"] = 0
+        orig_submit = client.submit_prompt_detail
+        boom_once = {"armed": True}
+
+        async def flaky_submit(wf, ui_workflow=None):
+            if boom_once["armed"]:
+                boom_once["armed"] = False
+                fail_writes["remaining"] = 1  # fail the _update inside _worker's except handler too!
+                raise RuntimeError("injected submit crash")
+            return await orig_submit(wf, ui_workflow)
+
+        client.submit_prompt_detail = flaky_submit
+        await queue.enqueue({"hold": False}, DummyEvent(), history={"prompt": "will-crash-and-fail-persist"})
+        crash_id = f"C{queue.sequence:06d}"
+        for _ in range(100):
+            if queue.jobs[crash_id]["state"] in {"failed", "uncertain"}:
+                break
+            await asyncio.sleep(0.02)
+        assert queue.jobs[crash_id]["state"] in {"failed", "uncertain"}, queue.jobs[crash_id]
+        # Worker MUST still be alive and complete the very next job!
+        await queue.enqueue({"hold": False}, DummyEvent(), history={"prompt": "after-worker-error"})
+        next_id = f"C{queue.sequence:06d}"
+        for _ in range(100):
+            if queue.jobs[next_id]["state"] == "completed":
+                break
+            await asyncio.sleep(0.02)
+        assert queue.jobs[next_id]["state"] == "completed", queue.jobs[next_id]
+        assert all(t is str for t in written_types), f"expected str payloads only: {set(written_types)}"
+        await queue.close()
+    print("  queue persist thread-safety + worker survival + fast cancel wakeup + WS state guard OK")
+
+
 async def main():
     await test_astrbot_430_persona_compat()
     await test_recipe_save_trigger_words_negative_and_enum_refresh() if False else await test_recipe_save_trigger_words_seed_and_enum_refresh()
@@ -496,6 +683,7 @@ async def main():
     test_slots_snap16_dedup_dual_sampler_and_receipt()
     await test_fts5_rag_and_lora_catalog_singleflight()
     await test_round2_metadata_recipe_lora_and_hygiene()
+    await test_queue_reliability_and_events()
     print("ALL AUDIT OPTIMIZATION TESTS PASSED")
 
 

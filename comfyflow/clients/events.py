@@ -9,6 +9,13 @@ import uuid
 from collections import OrderedDict
 
 
+_TERMINAL_EVENTS = {
+    "execution_success",
+    "execution_error",
+    "execution_interrupted",
+}
+
+
 class ExecutionEvents:
     def __init__(self, base_url: str, request_timeout: float) -> None:
         self.url = (
@@ -22,11 +29,32 @@ class ExecutionEvents:
         self.connected = False
         self.task = asyncio.create_task(self._listen())
 
+    def wake(self, pid: str) -> None:
+        signal = self.signals.get(pid)
+        if signal is not None:
+            signal.set()
+
+    def wake_all(self) -> None:
+        for signal in list(self.signals.values()):
+            signal.set()
+
     def handle(self, message: dict) -> None:
         kind, data = message.get("type"), message.get("data")
-        if not isinstance(data, dict) or not data.get("prompt_id"):
+        if not isinstance(data, dict):
             return
-        pid = str(data["prompt_id"])
+        if kind == "status":
+            remaining = (
+                (data.get("status") or {}).get("exec_info") or {}
+            ).get("queue_remaining")
+            if remaining == 0:
+                self.wake_all()
+            return
+        pid_raw = data.get("prompt_id")
+        if not pid_raw:
+            if kind == "executing" and data.get("node") is None:
+                self.wake_all()
+            return
+        pid = str(pid_raw)
         if kind not in {
             "execution_start",
             "progress",
@@ -36,18 +64,19 @@ class ExecutionEvents:
             "execution_interrupted",
         }:
             return
-        self.states[pid] = {"event": kind, **data}
-        self.states.move_to_end(pid)
-        while len(self.states) > 128:
-            self.states.popitem(last=False)
-        if kind in {
-            "execution_success",
-            "execution_error",
-            "execution_interrupted",
-        } or (kind == "executing" and data.get("node") is None):
-            signal = self.signals.get(pid)
-            if signal:
-                signal.set()
+        previous = self.states.get(pid)
+        # 避免 ComfyUI 报错/中断后紧跟的 executing(node=None) 覆盖掉终态错误信息
+        if not (
+            previous is not None
+            and previous.get("event") in _TERMINAL_EVENTS
+            and kind not in _TERMINAL_EVENTS
+        ):
+            self.states[pid] = {"event": kind, **data}
+            self.states.move_to_end(pid)
+            while len(self.states) > 128:
+                self.states.popitem(last=False)
+        if kind in _TERMINAL_EVENTS or (kind == "executing" and data.get("node") is None):
+            self.wake(pid)
 
     async def _listen(self) -> None:
         try:
@@ -64,6 +93,8 @@ class ExecutionEvents:
                         )
                     async with socket:
                         self.connected = True
+                        # 断线重连后立即唤醒等待中的任务核对历史，避免漏掉断线期间的完成事件
+                        self.wake_all()
                         connected_at = time.monotonic()
                         try:
                             async for message in socket:

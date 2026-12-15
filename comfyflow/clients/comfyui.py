@@ -485,7 +485,7 @@ class ComfyUIClient:
                     f"[ComfyUIDirect] POST /prompt 响应超时，任务可能已提交，"
                     f"请查队列确认: {e}"
                 )
-                return None, "提交请求超时，任务可能已在排队（请用 comfyui_queue 确认是否重复）"
+                return None, "提交请求超时，任务可能已在排队（请用 comfyui_job(action=\"queue\") 确认是否重复）"
             except httpx.HTTPError as e:
                 last_err = e
                 break
@@ -1602,12 +1602,25 @@ class ComfyUIClient:
         events = getattr(self, "_events", None)
         return dict(events.states.get(prompt_id, {})) if events is not None else {}
 
-    async def wait_for_history(self, prompt_id: str, timeout: float | None = None) -> tuple[dict | None, str | None]:
+    def wake_prompt(self, prompt_id: str) -> None:
+        events = getattr(self, "_events", None)
+        if events is not None and hasattr(events, "wake"):
+            events.wake(prompt_id)
+
+    async def wait_for_history(
+        self,
+        prompt_id: str,
+        timeout: float | None = None,
+        *,
+        cancel_check=None,
+    ) -> tuple[dict | None, str | None]:
         budget = self.timeout if timeout is None else max(0.0, timeout)
         deadline = time.monotonic() + budget
         events = self.start_events()
         try:
             while (remaining := deadline - time.monotonic()) > 0:
+                if cancel_check is not None and cancel_check():
+                    return None, f"等待已取消。prompt_id: {prompt_id}"
                 if getattr(self, "_closed", False):
                     return None, f"等待中断，插件连接已关闭。任务可能仍在执行。prompt_id: {prompt_id}，可继续查询该任务。"
                 state = self.execution_progress(prompt_id)
@@ -1624,6 +1637,8 @@ class ComfyUIClient:
                         signal = asyncio.create_task(events.wait(prompt_id, remaining))
                         try:
                             done, _ = await asyncio.wait({request, signal}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                            if cancel_check is not None and cancel_check():
+                                return None, f"等待已取消。prompt_id: {prompt_id}"
                             state = self.execution_progress(prompt_id)
                             if state.get("event") in {"execution_error", "execution_interrupted"}:
                                 return {"status": {"status_str": "error", "messages": [[state["event"], state]]}, "outputs": {}}, None
@@ -1641,6 +1656,8 @@ class ComfyUIClient:
                     state = self.execution_progress(prompt_id)
                 if entry is not None:
                     return entry, None
+                if cancel_check is not None and cancel_check():
+                    return None, f"等待已取消。prompt_id: {prompt_id}"
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
