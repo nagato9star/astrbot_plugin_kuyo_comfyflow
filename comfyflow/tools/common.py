@@ -187,6 +187,22 @@ async def _enqueue_generation(shared: dict, context, workflow: dict, history: di
         return f"加入队列失败：{error}"
 
 
+def _completion_wakeup_guard(context: ContextWrapper[AstrAgentContext] | None) -> str | None:
+    """在完成唤醒轮的执行期拦截重复生图/改图，不修改 tools Schema 以保留 Prompt Cache。"""
+    event = getattr(getattr(context, "context", None), "event", None)
+    if event is None or not hasattr(event, "get_extra"):
+        return None
+    meta = event.get_extra("agent_metadata")
+    if (isinstance(meta, dict) and meta.get("comfyui_completion_task_id")) or event.get_extra(
+        "comfyui_completion_task_id"
+    ):
+        return (
+            "图片已由后台交付，本次完成唤醒仅用于向用户自然接话，"
+            "无需重复生图、改图或轮询。请直接回复用户。"
+        )
+    return None
+
+
 def _message_images(context: ContextWrapper[AstrAgentContext]) -> list[Image]:
     event = getattr(getattr(context, "context", None), "event", None)
     message = getattr(getattr(event, "message_obj", None), "message", None) or []

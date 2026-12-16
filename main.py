@@ -36,6 +36,7 @@ from .comfyflow.clients.animadex import AnimaDexClient  # noqa: E402
 from .comfyflow.clients.comfyui import ComfyUIClient  # noqa: E402
 from .comfyflow.clients.vision import VisionInterrogateClient  # noqa: E402
 from .comfyflow.studio.config import refresh_config_options  # noqa: E402
+from .comfyflow.generation.notices import COMPLETION_GUIDANCE  # noqa: E402
 from .comfyflow.generation.queue import GenerationQueue  # noqa: E402
 from .comfyflow.generation.receipts import clean_task_result  # noqa: E402
 from .comfyflow.clients.external import CivitaiClient, DanbooruClient, GelbooruClient  # noqa: E402
@@ -530,7 +531,46 @@ class ComfyUIDirectPlugin(Star):
 
     @filter.on_waiting_llm_request()
     async def generation_turn_begin(self, event: AstrMessageEvent) -> None:
+        meta = event.get_extra("agent_metadata") if hasattr(event, "get_extra") else None
+        if isinstance(meta, dict) and meta.get("comfyui_completion_task_id"):
+            task_id = str(meta["comfyui_completion_task_id"])
+            event.set_extra("comfyui_task_reply", True)
+            event.set_extra("comfyui_backend_ids", list(meta.get("comfyui_backend_ids") or []))
+            sel_provider = meta.get("comfyui_selected_provider")
+            if isinstance(sel_provider, str) and sel_provider and not event.get_extra("selected_provider"):
+                event.set_extra("selected_provider", sel_provider)
+            # 补挂原触发消息的 group 对象，避免开启 group_name_display 时报 group object is None 或缺失群名
+            msg_obj = getattr(event, "message_obj", None)
+            current_group = getattr(msg_obj, "group", None)
+            if msg_obj is not None and (
+                current_group is None or not getattr(current_group, "group_name", "")
+            ):
+                group = self._generation_queue.source_group(task_id)
+                if group is not None:
+                    msg_obj.group = group
+            return
         self._generation_queue.begin_turn(event)
+
+    @filter.on_llm_request()
+    async def generation_completion_guidance(self, event: AstrMessageEvent, req: Any) -> None:
+        """为 AstrBot 4.30+ 原生完成唤醒附带临时接话指引（_no_save=True），不改动 tools 与 system_prompt 以保留 Prompt Cache。"""
+        meta = event.get_extra("agent_metadata") if hasattr(event, "get_extra") else None
+        if not (isinstance(meta, dict) and meta.get("comfyui_completion_task_id")):
+            return
+        if event.get_extra("_comfyui_guidance_attached"):
+            return
+        event.set_extra("_comfyui_guidance_attached", True)
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(parts, list):
+            return
+        try:
+            from astrbot.core.agent.message import TextPart
+        except ImportError:
+            return
+        part = TextPart(text=COMPLETION_GUIDANCE)
+        if hasattr(part, "mark_as_temp"):
+            part.mark_as_temp()
+        parts.append(part)
 
     @filter.after_message_sent()
     async def generation_turn_end(self, event: AstrMessageEvent) -> None:

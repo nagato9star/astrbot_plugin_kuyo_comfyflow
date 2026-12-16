@@ -28,7 +28,7 @@ from ..workflows.slots import apply_slots
 from ..workflows.slots import detect_slots
 from ..workflows.slots import source_image_slots
 from ..workflows.builder import WorkflowBuilder
-from .common import _ASYNC_GENERATION_HINT, _custom_edit_canvas_dimensions, _edit_canvas_dimensions, _enqueue_generation, _number, _remember_image_path, _remember_prompt_id, _resolve_source_images, _wait_outputs
+from .common import _ASYNC_GENERATION_HINT, _completion_wakeup_guard, _custom_edit_canvas_dimensions, _edit_canvas_dimensions, _enqueue_generation, _number, _remember_image_path, _remember_prompt_id, _resolve_source_images, _wait_outputs
 
 
 _EDIT_DESC = (
@@ -166,6 +166,8 @@ class ComfyuiEditTool(FunctionTool[AstrAgentContext]):
         )
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        if guard := _completion_wakeup_guard(context):
+            return guard
         prompt = str(kwargs.get("prompt") or "").strip()
         if not prompt:
             return "编辑失败：prompt 不能为空。"

@@ -38,7 +38,7 @@ from ..resources.catalog import model_argument
 from ..resources.catalog import selection_error
 from ..resources.prompt_db import clean_nai_syntax
 from ..workflows.builder import WorkflowBuilder
-from .common import _ASYNC_GENERATION_HINT, _enqueue_generation, _has_lora_input, _lora_array_schema, _remember_image_path, _remember_prompt_id, _validate_generation_values, _wait_outputs
+from .common import _ASYNC_GENERATION_HINT, _completion_wakeup_guard, _enqueue_generation, _has_lora_input, _lora_array_schema, _remember_image_path, _remember_prompt_id, _validate_generation_values, _wait_outputs
 from .reference import _match_lora_resources
 
 
@@ -531,6 +531,8 @@ class ComfyuiDrawTool(FunctionTool[AstrAgentContext]):
         return f"图片已发送。本地路径: {local_path}\nseed={seed}.{saved_note}\n" + task_reference({"prompt_id": pid})
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        if guard := _completion_wakeup_guard(context):
+            return guard
         prompt = str(kwargs.get("prompt") or "").strip()
         if not prompt:
             return "生成失败：prompt 不能为空。"

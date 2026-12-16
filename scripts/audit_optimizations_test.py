@@ -673,6 +673,210 @@ async def test_queue_reliability_and_events():
     print("  queue persist thread-safety + worker survival + fast cancel wakeup + WS state guard OK")
 
 
+async def test_astrbot_430_agent_service_wakeup_and_cache_guard():
+    import copy
+    import sys
+    from comfyflow.generation import agent as agent_mod
+    from comfyflow.generation.queue import GenerationQueue
+    from comfyflow.generation.notices import COMPLETION_GUIDANCE
+    from comfyflow.tools.draw import ComfyuiDrawTool
+    from comfyflow.tools.edit import ComfyuiEditTool
+    from comfyflow.tools.recipes import ComfyuiRecipeDrawTool
+
+    # 1) Runtime reentry guard intercepts all 3 generation tools during completion wakeup
+    #    without altering tool schemas (preserving Prompt Cache).
+    wakeup_event = SimpleNamespace(
+        get_extra=lambda k: {"comfyui_completion_task_id": "C000001"} if k == "agent_metadata" else None
+    )
+    wakeup_ctx = SimpleNamespace(context=SimpleNamespace(event=wakeup_event))
+    draw_tool = ComfyuiDrawTool()
+    edit_tool = ComfyuiEditTool()
+    recipe_draw_tool = ComfyuiRecipeDrawTool()
+    schema_before = copy.deepcopy(draw_tool.parameters)
+    out_draw = await draw_tool.call(wakeup_ctx, prompt="cat", model_family="anima")
+    out_edit = await edit_tool.call(wakeup_ctx, prompt="change hair")
+    out_recipe = await recipe_draw_tool.call(wakeup_ctx, prompt="cat")
+    assert "无需重复生图" in out_draw
+    assert "无需重复生图" in out_edit
+    assert "无需重复生图" in out_recipe
+    assert draw_tool.parameters == schema_before
+
+    # 2) GenerationQueue._deliver uses context.agent.run_turn() on AstrBot 4.30+ AFTER
+    #    releasing _session_guard(umo) (no deadlock when run_turn acquires same lock!),
+    #    and passes clean factual PlainInput without COMPLETION_GUIDANCE.
+    class FakeTurnStatus:
+        COMPLETED = "completed"
+        FAILED = "failed"
+        CANCELLED = "cancelled"
+
+    class FakePlainInput:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeRun:
+        def __init__(self, status=FakeTurnStatus.COMPLETED, delay=0.0):
+            self._status = status
+            self._delay = delay
+            self.cancelled = False
+
+        async def result(self):
+            if self._delay:
+                await asyncio.sleep(self._delay)
+            return SimpleNamespace(status=self._status, reason="completed", error=None)
+
+        async def cancel(self):
+            self.cancelled = True
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        run_calls = []
+        session_lock_checked = {"reacquired_ok": False}
+
+        class FakeAgentService:
+            def __init__(self, queue_ref):
+                self._q = queue_ref
+                self.next_run = None
+
+            async def run_turn(self, **kwargs):
+                # Must be able to acquire the exact same session lock without deadlocking!
+                async with self._q._session_guard(kwargs["umo"]):
+                    session_lock_checked["reacquired_ok"] = True
+                run_calls.append(kwargs)
+                return self.next_run or FakeRun()
+
+        class DummyConvMgr:
+            def __init__(self):
+                self.curr = "cid-430"
+
+            async def get_curr_conversation_id(self, umo):
+                return self.curr
+
+            async def get_conversation(self, umo, cid):
+                return SimpleNamespace(cid=cid, history="[]", persona_id=None)
+
+            async def add_message_pair(self, cid, u, a):
+                pass
+
+        class DummyContext:
+            def __init__(self):
+                self.conversation_manager = DummyConvMgr()
+                self.sent = []
+                self.agent = None
+
+            def get_config(self, **kwargs):
+                return {}
+
+            async def send_message(self, umo, chain):
+                self.sent.append((umo, chain))
+                return True
+
+        class DummyStore:
+            def save_history(self, item):
+                pass
+
+        class FastClient(ComfyUIClient):
+            def __init__(self):
+                super().__init__("127.0.0.1", 8188, timeout=10.0, events_enabled=False)
+
+            async def submit_prompt_detail(self, wf, ui_workflow=None):
+                return "pid-430", None
+
+            async def get_history_entry(self, pid):
+                return {
+                    "status": {"status_str": "success", "completed": True},
+                    "outputs": {"9": {"images": [{"filename": "ok.png", "type": "output"}]}},
+                }
+
+            async def download_image(self, filename, subfolder="", preview=None, image_type="output"):
+                return b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+        ctx = DummyContext()
+        queue = GenerationQueue(
+            ctx, FastClient(), DummyStore(), root / "out", root / "data", {},
+            concurrency=1, notify_llm=True, llm_timeout=1.0,
+        )
+        ctx.agent = FakeAgentService(queue)
+
+        class DummyEvent:
+            unified_msg_origin = "onebot:GroupMessage:G1"
+            message_str = "画个长门有希"
+            message_obj = SimpleNamespace(message_id="m1", timestamp=123, group=SimpleNamespace(group_name="SOS团"))
+
+            def get_extra(self, key):
+                return "prov-main" if key == "selected_provider" else None
+
+        from contextlib import nullcontext
+        from unittest.mock import patch as _patch
+        import types as _types
+
+        class _StubCompletionEvent:
+            def __init__(self, job, summary, config, send, original=None):
+                self.send = send
+                self.config = config
+                self.extras = {}
+            def set_extra(self, k, v):
+                self.extras[k] = v
+            def get_extra(self, k):
+                return self.extras.get(k)
+            def cleanup_temporary_local_files(self):
+                pass
+
+        async def _stub_send_reply(context, event, response, **kwargs):
+            await event.send(response.completion_text)
+            return response.completion_text
+
+        orig_types = agent_mod._agent_service_types
+        agent_mod._agent_service_types = lambda: (FakePlainInput, FakeTurnStatus)
+        stub_mods = {
+            "astrbot.api.provider": _types.SimpleNamespace(LLMResponse=SimpleNamespace),
+            "comfyflow.generation.reply": _types.SimpleNamespace(
+                CompletionEvent=_StubCompletionEvent, send_completion_reply=_stub_send_reply
+            ),
+            "comfyflow.generation.transport": _types.SimpleNamespace(
+                capture_completion_sends=lambda context, event: nullcontext()
+            ),
+        }
+        try:
+            await queue.enqueue({}, DummyEvent(), history={"prompt": "nagato yuki", "values": {"seed": 42}})
+            for _ in range(150):
+                if queue.jobs["C000001"].get("delivery_state") == "sent" and not queue.delivering:
+                    break
+                await asyncio.sleep(0.02)
+            assert queue.jobs["C000001"]["delivery_state"] == "sent", queue.jobs["C000001"]
+            assert session_lock_checked["reacquired_ok"] is True
+            assert len(run_calls) == 1
+            call = run_calls[0]
+            assert call["umo"] == "onebot:GroupMessage:G1"
+            assert call["conversation_id"] == "cid-430"
+            assert call["send_to_user"] is True
+            assert call["metadata"]["comfyui_completion_task_id"] == "C000001"
+            assert call["metadata"]["comfyui_selected_provider"] == "prov-main"
+            # PlainInput carries clean facts (no internal IDs, no long one-shot COMPLETION_GUIDANCE)
+            text = call["input_message"][0].text
+            assert "[ComfyUI 后台任务事件]" in text
+            assert "seed=42" in text
+            assert "pid-430" not in text and "C000001" not in text
+            assert COMPLETION_GUIDANCE not in text
+
+            # Timeout on AgentService -> cancels run and falls back to sending fallback notice
+            with _patch.dict(sys.modules, stub_mods):
+                slow_run = FakeRun(delay=5.0)
+                ctx.agent.next_run = slow_run
+                queue.llm_timeout = 0.08
+                await queue.enqueue({}, DummyEvent(), history={"prompt": "slow"})
+                for _ in range(150):
+                    if queue.jobs["C000002"].get("delivery_state") == "sent" and not queue.delivering:
+                        break
+                    await asyncio.sleep(0.02)
+                assert slow_run.cancelled is True
+                assert queue.jobs["C000002"]["delivery_state"] == "sent", queue.jobs["C000002"]
+                assert queue.jobs["C000002"].get("llm_error") == "TimeoutError"
+        finally:
+            agent_mod._agent_service_types = orig_types
+            await queue.close()
+    print("  AstrBot 4.30 AgentService run_turn wakeup + lock safety + cache-safe reentry guard OK")
+
+
 async def main():
     await test_astrbot_430_persona_compat()
     await test_recipe_save_trigger_words_negative_and_enum_refresh() if False else await test_recipe_save_trigger_words_seed_and_enum_refresh()
@@ -684,6 +888,7 @@ async def main():
     await test_fts5_rag_and_lora_catalog_singleflight()
     await test_round2_metadata_recipe_lora_and_hygiene()
     await test_queue_reliability_and_events()
+    await test_astrbot_430_agent_service_wakeup_and_cache_guard()
     print("ALL AUDIT OPTIMIZATION TESTS PASSED")
 
 

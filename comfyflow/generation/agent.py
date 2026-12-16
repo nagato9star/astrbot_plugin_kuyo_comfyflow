@@ -1,6 +1,155 @@
 """使用 AstrBot 主 Agent 处理已交付图片的后台完成事件。"""
 
+from __future__ import annotations
+
+import asyncio
+import time
 from dataclasses import fields
+
+from astrbot.api import logger
+
+from .notices import completion_event_text
+from .receipts import hide_task_ids
+
+
+def _agent_service_types():
+    """AstrBot 4.30+ 原生 AgentService 公开类型；旧版 SDK 不存在时返回 None。"""
+    try:
+        from astrbot.api.agents import PlainInput, TurnStatus
+        return PlainInput, TurnStatus
+    except ImportError:
+        try:
+            from astrbot.core.agent.input import PlainInput
+            from astrbot.core.agent.runtime import TurnStatus
+            return PlainInput, TurnStatus
+        except ImportError:
+            return None
+
+
+def has_agent_service(context) -> bool:
+    """判断当前 AstrBot 是否支持 4.30+ 原生 context.agent.run_turn()。"""
+    agent = getattr(context, "agent", None)
+    return (
+        agent is not None
+        and callable(getattr(agent, "run_turn", None))
+        and _agent_service_types() is not None
+    )
+
+
+async def wake_via_agent_service(
+    context,
+    *,
+    job: dict,
+    summary: str,
+    backend_ids: list[str],
+    source_event=None,
+    timeout: float = 60.0,
+) -> tuple[bool, str | None]:
+    """通过 AstrBot 4.30+ 原生 AgentService.run_turn() 唤醒主 Agent。
+
+    完整继承会话历史（ConversationV3）、人设、记忆、知识库与分段/TTS 投递管线，
+    且不修改 tools/system_prompt 以保持主对话 Prompt Cache 前缀命中。
+    返回 (是否已由 AgentService 接管处理, 失败/降级原因)。
+    """
+    types = _agent_service_types()
+    agent = getattr(context, "agent", None)
+    if types is None or agent is None or not callable(getattr(agent, "run_turn", None)):
+        return False, None
+    PlainInput, TurnStatus = types
+
+    manager = context.conversation_manager
+    cid = job.get("cid")
+    if cid and await manager.get_curr_conversation_id(job["umo"]) != cid:
+        logger.info(
+            f"[ComfyUIDirect] 任务 {job['id']} 原生唤醒跳过：原对话已切换或不存在。"
+        )
+        return True, None
+    if cid and await manager.get_conversation(job["umo"], cid) is None:
+        logger.info(
+            f"[ComfyUIDirect] 任务 {job['id']} 原生唤醒跳过：原对话已删除。"
+        )
+        return True, None
+
+    clean_ids = list(dict.fromkeys(x for x in backend_ids if x))
+    clean_summary = hide_task_ids(summary, clean_ids)
+    # 持久化进 ConversationV3 的用户消息仅包含简洁任务事实；
+    # 一次性行为指引由 on_llm_request hook 以 TextPart.mark_as_temp() 附加，避免污染历史。
+    event_text = completion_event_text(clean_summary)
+
+    valid_source = None
+    if (
+        source_event is not None
+        and getattr(source_event, "unified_msg_origin", None) == job["umo"]
+    ):
+        valid_source = source_event
+
+    metadata = {
+        "comfyui_completion_task_id": job["id"],
+        "comfyui_backend_ids": clean_ids,
+        "comfyui_selected_provider": job.get("selected_provider") or "",
+    }
+    started = time.monotonic()
+    logger.info(
+        f"[ComfyUIDirect] 任务 {job['id']} 通过 AgentService.run_turn 唤醒主 Agent："
+        f"会话={job['umo']} 对话={cid or '(current)'} 图片={job.get('images_sent', 0)} 张。"
+    )
+    try:
+        run = await agent.run_turn(
+            umo=job["umo"],
+            input_message=[PlainInput(text=event_text)],
+            send_to_user=True,
+            source_event=valid_source,
+            conversation_id=cid or None,
+            metadata=metadata,
+        )
+    except Exception as error:
+        detail = str(error) or type(error).__name__
+        logger.warning(
+            f"[ComfyUIDirect] 任务 {job['id']} AgentService.run_turn 提交失败，回退兼容路径: {detail}"
+        )
+        return False, detail
+
+    try:
+        result = await asyncio.wait_for(run.result(), timeout)
+    except TimeoutError:
+        logger.warning(
+            f"[ComfyUIDirect] 任务 {job['id']} AgentService.run_turn 超时（{timeout:g}s），取消并改发兜底文案。"
+        )
+        try:
+            await run.cancel()
+        except Exception:
+            pass
+        return False, "TimeoutError"
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        detail = str(error) or type(error).__name__
+        logger.warning(
+            f"[ComfyUIDirect] 任务 {job['id']} AgentService.run_turn 执行异常，改发兜底文案: {detail}"
+        )
+        return False, detail
+
+    elapsed = time.monotonic() - started
+    status = getattr(result, "status", None)
+    if status == TurnStatus.COMPLETED:
+        reason = getattr(result, "reason", None)
+        logger.info(
+            f"[ComfyUIDirect] 任务 {job['id']} AgentService 唤醒完成："
+            f"耗时={elapsed:.2f}s reason={reason or 'completed'}。"
+        )
+        return True, None
+    if status == TurnStatus.FAILED:
+        err_obj = getattr(result, "error", None)
+        detail = getattr(err_obj, "message", None) or "Agent turn failed"
+        logger.warning(
+            f"[ComfyUIDirect] 任务 {job['id']} AgentService 唤醒执行失败（框架已向用户回报）：{detail}"
+        )
+        return True, detail
+    detail = getattr(result, "reason", None) or str(status or "cancelled")
+    logger.info(
+        f"[ComfyUIDirect] 任务 {job['id']} AgentService 唤醒结束（状态={status}）：{detail}"
+    )
+    return True, detail
 
 
 def native_api():
