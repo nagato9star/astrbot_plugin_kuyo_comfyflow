@@ -159,6 +159,14 @@ class GenerationQueue:
         if ready:
             ready.set()
 
+    def source_group(self, task_id: str) -> Any:
+        """返回原触发消息的 group 对象，补足 AgentWakeupEvent 未拷贝 group 的缺口。"""
+        original = self.events.get(task_id)
+        if not original:
+            return None
+        msg_obj = getattr(original[0], "message_obj", None)
+        return getattr(msg_obj, "group", None)
+
     async def _persist(self) -> None:
         # Called under mutation_lock. Serialize on the event loop into an immutable JSON
         # string before handing off disk I/O to a worker thread, avoiding cross-thread dict
@@ -779,13 +787,105 @@ class GenerationQueue:
     async def _deliver(self, job: dict) -> None:
         event = None
         try:
-            from astrbot.api.provider import LLMResponse
-            from .reply import CompletionEvent, send_completion_reply
-            from .transport import capture_completion_sends
+            from .agent import has_agent_service, wake_via_agent_service
 
             original = self.events.get(job["id"])
             if original and original[1]:
                 await original[1].wait()
+
+            use_agent_service = self.notify_llm and has_agent_service(self.context)
+            if use_agent_service:
+                # 阶段 1：持会话锁先稳妥发送图片，随后立刻释放会话锁，
+                # 避免 AstrBot 4.30 NativeAgentSession 内部再次获取 session_lock_manager 造成死锁。
+                async with self._session_guard(job["umo"]), self.delivery_slots:
+                    await self._update(job, delivery_state="sending")
+                    for path in job["paths"][job["images_sent"] :]:
+                        await self._send(job, MessageChain().file_image(path))
+                        await self._update(job, images_sent=job["images_sent"] + 1)
+                    if job["paths"]:
+                        self.shared.setdefault("last_image_paths", {})[job["umo"]] = job[
+                            "paths"
+                        ][0]
+                    logger.info(
+                        f"[ComfyUIDirect] 任务 {job['id']} 图片发送结束："
+                        f"{job['images_sent']}/{len(job['paths'])} 张，生成状态={job['state']}。"
+                    )
+
+                summary = completion_summary(job, LABELS[job["state"]])
+                backend_ids = [
+                    item.get("prompt_id", "")
+                    for item in self.jobs.values()
+                    if item["umo"] == job["umo"] and item.get("prompt_id")
+                ]
+                async with self.llm_reply_slots:
+                    handled, agent_error = await wake_via_agent_service(
+                        self.context,
+                        job=job,
+                        summary=summary,
+                        backend_ids=backend_ids,
+                        source_event=original[0] if original else None,
+                        timeout=self.llm_timeout,
+                    )
+                if handled:
+                    sent_updates: dict[str, Any] = {"delivery_state": "sent"}
+                    if agent_error is not None:
+                        sent_updates["llm_error"] = agent_error
+                    await self._update(job, **sent_updates)
+                    return
+
+                # AgentService 提交失败或超时：重新持锁发简短兜底文案，确保用户收到完成反馈。
+                from astrbot.api.provider import LLMResponse
+                from .reply import CompletionEvent, send_completion_reply
+                from .transport import capture_completion_sends
+
+                async with self._session_guard(job["umo"]), self.delivery_slots:
+                    event = CompletionEvent(
+                        job,
+                        summary,
+                        self.context.get_config(umo=job["umo"]),
+                        lambda chain: self._send(job, chain),
+                        original=original[0] if original else None,
+                    )
+                    event.set_extra("comfyui_backend_ids", backend_ids)
+                    fallback_resp = LLMResponse(
+                        role="assistant",
+                        completion_text=fallback_notice(job, LABELS[job["state"]]),
+                    )
+                    with capture_completion_sends(self.context, event):
+                        text = await send_completion_reply(
+                            self.context, event, fallback_resp, from_llm=False
+                        )
+                    sent_updates = {"delivery_state": "sent"}
+                    if agent_error is not None:
+                        sent_updates["llm_error"] = agent_error
+                    if text and job.get("cid"):
+                        clean_summary = hide_task_ids(summary, [job.get("prompt_id", "")])
+                        sent_updates["history_pair"] = [
+                            {
+                                "role": "user",
+                                "content": "[ComfyUI 后台任务事件]\n" + clean_summary,
+                            },
+                            {"role": "assistant", "content": text},
+                        ]
+                    await self._update(job, **sent_updates)
+                    if job.get("history_pair"):
+                        manager = self.context.conversation_manager
+                        if await manager.get_curr_conversation_id(job["umo"]) == job["cid"]:
+                            try:
+                                await manager.add_message_pair(
+                                    job["cid"], *job["history_pair"]
+                                )
+                            except Exception as error:
+                                await self._update(job, history_error=str(error))
+                                logger.warning(
+                                    f"[ComfyUIDirect] 任务 {job['id']} 兜底通知已发送，历史写入失败: {error}"
+                                )
+                    return
+
+            from astrbot.api.provider import LLMResponse
+            from .reply import CompletionEvent, send_completion_reply
+            from .transport import capture_completion_sends
+
             async with self._session_guard(job["umo"]), self.delivery_slots:
                 await self._update(job, delivery_state="sending")
                 for path in job["paths"][job["images_sent"] :]:

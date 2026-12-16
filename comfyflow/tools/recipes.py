@@ -18,7 +18,7 @@ from ..storage.recipes import recipe_family
 from ..storage.recipes import recipe_template
 from ..workflows.slots import parse_lora
 from ..workflows.builder import WorkflowBuilder
-from .common import _ASYNC_GENERATION_HINT, _lora_array_schema, _recipe_enum
+from .common import _ASYNC_GENERATION_HINT, _completion_wakeup_guard, _lora_array_schema, _recipe_enum
 from .draw import ComfyuiDrawTool
 
 
@@ -257,6 +257,8 @@ class ComfyuiRecipeDrawTool(FunctionTool[AstrAgentContext]):
             prop["description"] = "当前没有配方，请先在 Workflow Studio 静态配方页保存"
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
+        if guard := _completion_wakeup_guard(context):
+            return guard
         prompt = str(kwargs.get("prompt") or "").strip()
         if not prompt:
             return "生成失败：prompt 不能为空。"
