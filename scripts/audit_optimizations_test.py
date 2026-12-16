@@ -877,6 +877,83 @@ async def test_astrbot_430_agent_service_wakeup_and_cache_guard():
     print("  AstrBot 4.30 AgentService run_turn wakeup + lock safety + cache-safe reentry guard OK")
 
 
+async def test_submit_no_object_info_self_ddos():
+    import httpx
+
+    # 1) submit_prompt_detail must NEVER fire /object_info when self._object_info is None
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.url.path)
+        if req.url.path == "/prompt":
+            return httpx.Response(200, json={"prompt_id": "pid-fast-submit"})
+        raise AssertionError(f"unexpected request before /prompt: {req.url.path}")
+
+    c = ComfyUIClient("127.0.0.1", 8188, request_timeout=15.0, events_enabled=False)
+    c._client = httpx.AsyncClient(base_url=c.base_url, transport=httpx.MockTransport(handler))
+    try:
+        pid, err = await c.submit_prompt_detail({"1": {"class_type": "Test", "inputs": {}}})
+        assert pid == "pid-fast-submit" and err is None
+        assert seen == ["/prompt"], seen
+    finally:
+        await c.close()
+
+    # 2) POST /prompt ReadTimeout must keep '可能' (uncertain) and NOT leak raw tool syntax
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=req)
+
+    c2 = ComfyUIClient("127.0.0.1", 8188, request_timeout=15.0, events_enabled=False)
+    c2._client = httpx.AsyncClient(base_url=c2.base_url, transport=httpx.MockTransport(timeout_handler))
+    try:
+        pid, err = await c2.submit_prompt_detail({"1": {"class_type": "Test", "inputs": {}}})
+        assert pid is None and err and "可能" in err
+        assert "comfyui_job" not in err and "comfyui_queue" not in err, err
+    finally:
+        await c2.close()
+
+    # 3) Slow /object_info triggers cooldown so subsequent refreshes go straight to /models/*
+    obj_calls = []
+
+    class SlowObjClient(ComfyUIClient):
+        async def get_object_info(self, force_refresh=False):
+            obj_calls.append(force_refresh)
+            await asyncio.sleep(5)
+            return None
+
+        async def list_models_folder(self, folder):
+            return ["anima_baseV10.safetensors"] if folder == "diffusion_models" else []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        c3 = SlowObjClient("127.0.0.1", 8188, cache_file=Path(tmp) / "m.json", request_timeout=0.05)
+        try:
+            r1 = await c3.generation_resources(force_refresh=True)
+            assert "anima_baseV10.safetensors" in r1["unet_name"]
+            assert len(obj_calls) == 1
+            # Second refresh must skip slow /object_info during cooldown!
+            r2 = await c3.generation_resources(force_refresh=True)
+            assert "anima_baseV10.safetensors" in r2["unet_name"]
+            assert len(obj_calls) == 1, f"expected cooldown skip, got {len(obj_calls)} calls"
+        finally:
+            await c3.close()
+
+    # 4) list_history must NOT fall back to unbounded /history after ReadTimeout
+    hist_urls = []
+
+    def hist_timeout(req: httpx.Request) -> httpx.Response:
+        hist_urls.append(str(req.url))
+        raise httpx.ReadTimeout("timeout", request=req)
+
+    c4 = ComfyUIClient("127.0.0.1", 8188, request_timeout=0.05, events_enabled=False)
+    c4._client = httpx.AsyncClient(base_url=c4.base_url, transport=httpx.MockTransport(hist_timeout))
+    try:
+        rows = await c4.list_history(10)
+        assert rows == []
+        assert all("max_items=10" in u for u in hist_urls), hist_urls
+    finally:
+        await c4.close()
+    print("  submit_prompt no /object_info self-DDoS + slow cooldown + list_history guard + clean timeout message OK")
+
+
 async def main():
     await test_astrbot_430_persona_compat()
     await test_recipe_save_trigger_words_negative_and_enum_refresh() if False else await test_recipe_save_trigger_words_seed_and_enum_refresh()
@@ -889,6 +966,7 @@ async def main():
     await test_round2_metadata_recipe_lora_and_hygiene()
     await test_queue_reliability_and_events()
     await test_astrbot_430_agent_service_wakeup_and_cache_guard()
+    await test_submit_no_object_info_self_ddos()
     print("ALL AUDIT OPTIMIZATION TESTS PASSED")
 
 

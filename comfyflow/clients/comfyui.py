@@ -273,6 +273,7 @@ class ComfyUIClient:
         # /object_info 缓存（构造 UI 快照用），进程内一次
         self._object_info: dict | None = None
         self._object_info_at = 0.0
+        self._object_info_slow_until = 0.0
         self._object_info_lock = asyncio.Lock()
         self._memory_cache: dict | None = None
         self._cache_stamp = None
@@ -378,11 +379,31 @@ class ComfyUIClient:
             if (not force_refresh and self._object_info is not None
                     and time.monotonic() - self._object_info_at < max(self.cache_ttl, 60)):
                 return self._object_info
-            data = await self._get("/object_info")
+            started = time.monotonic()
+            # /object_info 在节点众多的 ComfyUI 上单次可能耗时 15-30s；单次宽容超时避免 3 次重试把服务端主线程彻底堵死
+            resp = await self._request_with_retry(
+                "GET",
+                "/object_info",
+                timeout=max(self.request_timeout, 45.0),
+                attempts=1,
+                label="节点定义",
+            )
+            data = None
+            if resp is not None:
+                try:
+                    data = resp.json()
+                except ValueError as e:
+                    logger.warning(f"[ComfyUIDirect] GET {self.base_url}/object_info 响应非 JSON: {e}")
+            elapsed = time.monotonic() - started
             if isinstance(data, dict) and data:
                 self._object_info = data
                 self._object_info_at = time.monotonic()
+                if elapsed >= 5.0:
+                    self._object_info_slow_until = time.monotonic() + max(self.cache_ttl, 300)
+                else:
+                    self._object_info_slow_until = 0.0
                 return self._object_info
+            self._object_info_slow_until = time.monotonic() + 300.0
             return None if force_refresh else self._object_info
 
 
@@ -446,13 +467,9 @@ class ComfyUIClient:
                 body["extra_data"] = {"extra_pnginfo": {"workflow": ui_workflow}}
                 self._meta_debug("inject_original_ui")
             else:
-                # 仅使用已就绪的内存 /object_info 注入可选 UI 快照，避免首次出图阻塞等待 10-20MB 大接口
+                # 仅使用已就绪的内存 /object_info 注入可选 UI 快照；绝不在提交前现拉全量 /object_info，
+                # 避免节点众多的 ComfyUI 上同步阻塞主事件循环导致紧随其后的 POST /prompt 必然超时。
                 objinfo = self._object_info
-                if objinfo is None:
-                    try:
-                        objinfo = await asyncio.wait_for(self._get_object_info_cached(), timeout=2.0)
-                    except (TimeoutError, Exception):
-                        objinfo = None
                 if objinfo:
                     extra_pnginfo = build_extra_pnginfo(workflow, objinfo)
                     if extra_pnginfo:
@@ -466,9 +483,13 @@ class ComfyUIClient:
             logger.warning(f"[ComfyUIDirect] 元数据注入失败，按裸提交继续: {e}")
             self._meta_debug(f"inject_fail: {e!r}")
         last_err: Exception | None = None
+        submit_timeout = httpx.Timeout(
+            max(self.request_timeout, 30.0),
+            connect=min(5.0, self.request_timeout),
+        )
         for i in range(2):
             try:
-                resp = await self.client.post("/prompt", json=body)
+                resp = await self.client.post("/prompt", json=body, timeout=submit_timeout)
                 last_err = None
             except SUBMIT_RETRYABLE_EXC as e:
                 last_err = e
@@ -485,7 +506,7 @@ class ComfyUIClient:
                     f"[ComfyUIDirect] POST /prompt 响应超时，任务可能已提交，"
                     f"请查队列确认: {e}"
                 )
-                return None, "提交请求超时，任务可能已在排队（请用 comfyui_job(action=\"queue\") 确认是否重复）"
+                return None, "提交请求超时，任务可能已在 ComfyUI 排队，请先确认队列避免重复生成。"
             except httpx.HTTPError as e:
                 last_err = e
                 break
@@ -562,9 +583,23 @@ class ComfyUIClient:
     async def list_history(self, max_items: int = 12) -> list[dict]:
         """最近执行记录，用于 WebUI 从 ComfyUI 导入工作流。"""
         limit = max(1, int(max_items or 12))
-        history = await self._get("/history", params={"max_items": limit})
-        if history is None:
+        history = None
+        resp = await self._request_with_retry(
+            "GET",
+            "/history",
+            params={"max_items": limit},
+            allow_not_found=True,
+            label="历史记录",
+        )
+        # 仅在旧版 ComfyUI 不支持 max_items（400/404/422）时才回退无参数全量 /history，
+        # 避免超时/网络抖动时再发起 3 次无上限全量历史拉取雪上加霜。
+        if resp is not None and resp.status_code in {400, 404, 422}:
             history = await self._get("/history")
+        elif resp is not None:
+            try:
+                history = resp.json()
+            except ValueError as e:
+                logger.warning(f"[ComfyUIDirect] GET {self.base_url}/history 响应非 JSON: {e}")
         if not isinstance(history, dict):
             return []
         rows: list[dict] = []
@@ -1307,11 +1342,16 @@ class ComfyUIClient:
         mime_type, _ = mimetypes.guess_type(filename)
         if not mime_type or not mime_type.startswith("image/"):
             return None, "只允许上传图片文件（png/jpg/jpeg/webp/gif 等）"
+        upload_timeout = httpx.Timeout(
+            max(self.request_timeout, 30.0),
+            connect=min(5.0, self.request_timeout),
+        )
         try:
             resp = await self.client.post(
                 "/upload/image",
                 files={"image": (filename, content, mime_type)},
                 data={"overwrite": "true"},
+                timeout=upload_timeout,
             )
         except httpx.HTTPError as e:
             logger.error(f"[ComfyUIDirect] 上传图片失败: {e}")
@@ -1396,7 +1436,11 @@ class ComfyUIClient:
         if preview:
             params["preview"] = preview
         resp = await self._request_with_retry(
-            "GET", "/view", params=params, label=f"下载 {filename}"
+            "GET",
+            "/view",
+            params=params,
+            timeout=max(self.request_timeout, 30.0),
+            label=f"下载 {filename}",
         )
         if resp is None:
             return None
@@ -1577,11 +1621,14 @@ class ComfyUIClient:
     async def warm_up_cache(self) -> None:
         """插件加载时后台预热资源清单（自动同步）。
 
-        ComfyUI 刚启动时 /object_info 可能尚未就绪（空响应），最多重试 3 次。
+        先走轻量 /models/* 目录秒级就绪，再在后台无截断拉取一次 /object_info 供 PNG 元数据复用；
+        ComfyUI 刚启动时尚未就绪时最多重试 3 次。
         """
         for attempt in range(1, 4):
-            resources = await self.generation_resources()
+            resources = await self.generation_resources(prefer_folders=True)
             if resources.get("unet_name") or resources.get("lora_name"):
+                if not self._closed and self._object_info is None:
+                    await self.get_object_info()
                 return
             if attempt < 3:
                 await asyncio.sleep(8)
@@ -1679,12 +1726,20 @@ class ComfyUIClient:
 
     async def _node_resource_snapshot(self, *, force_refresh: bool = False) -> tuple[dict, set[str]] | None:
         """从加载节点读取目录，包括自定义节点提供的资源。"""
+        # 已知该 ComfyUI 的 /object_info 很慢（如数千节点耗时 15-30s），或后台已有 /object_info 在途时，
+        # 直接返回 None 让 generation_resources 走 0.03s 的 /models/* 分类接口，避免阻塞或重复轰炸服务端事件循环。
+        if (
+            self._object_info_lock.locked()
+            or time.monotonic() < getattr(self, "_object_info_slow_until", 0.0)
+        ):
+            return None
         cap = 15.0 if force_refresh else 5.0
         deadline = min(self.request_timeout, cap)
         try:
             async with asyncio.timeout(deadline):
-                obj = await self.get_object_info(force_refresh=True)
+                obj = await self.get_object_info(force_refresh=force_refresh)
         except TimeoutError:
+            self._object_info_slow_until = time.monotonic() + 300.0
             obj = None
         if obj:
             available = set()
