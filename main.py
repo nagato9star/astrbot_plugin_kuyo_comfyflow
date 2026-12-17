@@ -31,6 +31,7 @@ for _name in tuple(sys.modules):
         sys.modules.pop(_name, None)
 
 from .comfyflow.resources.characters import CharacterTagLookup  # noqa: E402
+from .comfyflow.resources.prompt_service import PromptService  # noqa: E402
 from .comfyflow.resources.prompt_db import PromptKnowledgeBase  # noqa: E402
 from .comfyflow.clients.animadex import AnimaDexClient  # noqa: E402
 from .comfyflow.clients.comfyui import ComfyUIClient  # noqa: E402
@@ -326,21 +327,22 @@ class ComfyUIDirectPlugin(Star):
             families=self._families,
         )
         self._recipe_draw_tool.refresh_schema()
-        self._reverse_prompt_tool = ComfyuiReversePromptTool(
+        prompt_service = PromptService(
             vision=self._vision,
-            optimizer_client=self._optimizer_client,
-            prompt_kb=self._prompt_kb,
+            optimizer=self._optimizer_client,
+            kb=self._prompt_kb,
             use_rag=self._optimize_use_rag,
             auto_sync_db=self._optimize_use_rag,
-            optimizer_system_prompt=self._optimizer_system_prompt,
-            output_dir=self._output_dir,
-            shared=shared,
+            system_prompt=self._optimizer_system_prompt,
             families=self._families,
             builder=self._builder,
             profiles=self._profiles,
             comfy_client=self._client,
             character_lookup=self._character_lookup,
             recipe_store=self._store,
+        )
+        self._reverse_prompt_tool = ComfyuiReversePromptTool(
+            prompt_service=prompt_service, output_dir=self._output_dir, shared=shared,
         )
         self._reverse_prompt_tool.refresh_schema()
         self._draw_tool.on_schema_change = self._recipe_draw_tool.refresh_schema
@@ -405,12 +407,7 @@ class ComfyUIDirectPlugin(Star):
                 plugin_config=config,
                 auto_trigger_words=bool(cfg.get("auto_lora_trigger_words", False)),
                 edit_workflows=self._edit_workflows,
-                vision_client=self._vision,
-                optimizer_client=self._optimizer_client,
-                prompt_kb=self._prompt_kb,
-                optimize_use_rag=self._optimize_use_rag,
-                optimizer_system_prompt=self._optimizer_system_prompt,
-                character_lookup=self._character_lookup,
+                prompt_service=prompt_service,
                 reverse_prompt_tool=self._reverse_prompt_tool,
                 recipe_tool=self._recipe_tool,
             )

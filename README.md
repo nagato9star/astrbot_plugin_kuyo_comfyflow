@@ -20,6 +20,12 @@ Kuyo ComfyFlow 是一款基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot)
 
 先在 Workflow Studio 工作流页导入 ComfyUI 工作流，再为已有模型家族绑定生图或编辑图用途。LLM 调用 `comfyui_draw` 时填写模型家族，插件便会走对应工作流自由生图。
 
+生图技能整合了 [Prompt Craft](https://github.com/Luxvanyu/prompt-craft/tree/721aaed8308441570219b455d2af6d9c258ad1e8)（Luxvanyu，[MIT](skills/kuyo-comfyflow-generation/references/prompt-craft/LICENSE)）。[原技能入口与参考章节](skills/kuyo-comfyflow-generation/references/prompt-craft/index.md)供直接写词和审图查阅。插件未引入上游脚本、外部语料库或额外联网步骤。
+
+Workflow Studio 和 `comfyui_reverse_prompt(mode="optimize")` 共用[润色摘要](skills/kuyo-comfyflow-generation/references/prompt-craft/guide.md)。插件根据画面描述、关注点和画幅选取最多三个专题，优先保留模型家族规则。可在 API 返回的 `injected.craft_segments` 查看实际注入项。配置自定义润色系统提示词后，两类指南都跳过。
+
+聊天工具和 Studio 通过同一套提示词服务处理请求。文本润色的 `style` 支持 `auto`、`danbooru`、`natural`。要检查实际画面，聊天工具用 `mode="critique"`，Studio 的 `/interrogate` 接口用 `style="critique"`。审图直接调用视觉模型，普通反推仍优先读取图片元数据。
+
 调试出满意的底模、LoRA、画幅和采样参数后，可以另存为配方。`comfyui_recipe_draw` 只需配方名和本次提示词，即可快捷复用整套参数。配方引用模型家族；工作流选择和节点槽位由家族及工作流档案统一管理，因此更换家族工作流无需逐份修改配方。
 
 本插件完全开源免费，欢迎 Issue 和 PR。

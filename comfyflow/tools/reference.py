@@ -19,6 +19,7 @@ from ..resources.sources import lookup_animadex
 from ..resources.sources import lookup_booru
 from ..clients.animadex import AnimaDexClient
 from ..clients.comfyui import ComfyUIClient
+from ..resources.lora_metadata import LORA_CATEGORY_ALIASES, extract_trigger_words, normalize_lora_metadata
 from ..clients.external import CivitaiClient
 from ..clients.external import DanbooruClient
 from ..clients.external import GelbooruClient
@@ -33,7 +34,8 @@ from ..resources.catalog import model_argument
 from ..resources.catalog import page_number
 from ..resources.catalog import resource_family
 from ..resources.catalog import selection_error
-from .common import _RESOURCE_QUERY_PROPERTIES, _as_bool, _match_resource
+from ..arguments import as_bool
+from .common import _RESOURCE_QUERY_PROPERTIES, _match_resource
 from .recipe_lookup import lookup_recipes
 from ..storage.recipes import RecipeStore
 
@@ -111,7 +113,7 @@ def _match_lora_resources(
     for name in names:
         info = metadata.get(name) or {}
         categories = {str(x).casefold() for x in info.get("categories") or []}
-        for category, aliases in ComfyUIClient._LORA_CATEGORY_ALIASES.items():
+        for category, aliases in LORA_CATEGORY_ALIASES.items():
             if category in categories and any(q == str(alias).casefold() for alias in aliases):
                 category_hits.append(name)
                 break
@@ -296,7 +298,7 @@ async def _local_model_info(client: ComfyUIClient, name: str, kind: str, cached_
     # LoRA Manager 保存的 sidecar/Civitai 信息比 safetensors 头部更完整，
     # 尤其是 style/character 分类、用途说明和推荐权重。
     manager_meta = await client.get_lora_manager_metadata(name) if kind == "lora" else None
-    manager_info = ComfyUIClient.normalize_lora_metadata(manager_meta, fallback=cached_lora)
+    manager_info = normalize_lora_metadata(manager_meta, fallback=cached_lora)
     if cached_lora and cached_lora.get("trusted_trigger_words"):
         manager_info["trusted_trigger_words"] = cached_lora["trusted_trigger_words"]
     summary = _lora_info_summary(manager_info, detailed=True)
@@ -326,7 +328,7 @@ async def _local_model_info(client: ComfyUIClient, name: str, kind: str, cached_
         parts.append(f"作者: {author}")
     if tags:
         parts.append(f"标签: {tags}")
-    triggers, source = ComfyUIClient._extract_trigger_words(meta)
+    triggers, source = extract_trigger_words(meta)
     if triggers:
         label = "标签推测（仅供参考）" if source in {"tag_frequency", "dataset"} else "触发词"
         parts.append(f"{label}: {', '.join(triggers)}")
@@ -772,7 +774,7 @@ class ComfyuiCivitaiSearchTool(FunctionTool[AstrAgentContext]):
             limit = min(max(int(kwargs.get("limit") or 5), 1), 10)
         except (TypeError, ValueError):
             limit = 5
-        nsfw = _as_bool(kwargs.get("nsfw", False))
+        nsfw = as_bool(kwargs.get("nsfw", False))
         if mode == "version":
             return await self._version(kwargs, nsfw)
         if not query:
@@ -842,8 +844,8 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         family = str(kwargs.get("model_family") or "").strip()
         limit = kwargs.get("limit", 5)
         offset = kwargs.get("offset", 0)
-        include_unknown = _as_bool(kwargs.get("include_unknown"))
-        detailed = _as_bool(kwargs.get("detail"))
+        include_unknown = as_bool(kwargs.get("include_unknown"))
+        detailed = as_bool(kwargs.get("detail"))
         names = None
         raw_folder_listing = False
         if kind == "folder":
@@ -863,7 +865,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
                 include_unknown = True
                 raw_folder_listing = True
 
-        refresh = _as_bool(kwargs.get("refresh"))
+        refresh = as_bool(kwargs.get("refresh"))
         if kind == "model" and not refresh:
             if names is None:
                 resources = await self.client.generation_resources(prefer_folders=True)
@@ -1013,7 +1015,7 @@ class ComfyuiLookupTool(FunctionTool[AstrAgentContext]):
         if not query:
             return "查询角色/画师/作品系列时 query 必填。"
         source = str(kwargs.get("source") or "auto").strip().lower()
-        detail = posts_only or _as_bool(kwargs.get("detail"))
+        detail = posts_only or as_bool(kwargs.get("detail"))
         if source not in {"auto", "danbooru", "gelbooru", "animadex"}:
             return "查询失败：source 仅支持 auto/danbooru/gelbooru/animadex。"
         if posts_only and source == "animadex":

@@ -7,7 +7,6 @@ import base64
 import binascii
 import copy
 import json
-import random
 from pathlib import Path
 from typing import Any
 
@@ -15,26 +14,20 @@ from astrbot.api import logger
 
 from ..clients.comfyui import (
     ComfyUIClient,
-    execution_error_message,
-    image_media_type,
 )
 from ..clients.vision import VisionInterrogateClient
-from ..resources.interrogate import reverse_prompt
 from ..resources.prompt_db import PromptKnowledgeBase
-from ..resources.prompt_optimizer import optimize_prompt
-from ..storage.images import save_image
-from ..tools.common import _as_bool, _resolve_allowed_image_paths
-from ..resources.catalog import selection_error
+from ..resources.prompt_service import PromptService
+from ..arguments import as_bool
+from ..tools.common import _resolve_allowed_image_paths
 from ..workflows.registry import EditWorkflowRegistry, ModelFamilyRegistry, WorkflowProfileStore
 from .config import refresh_config_options
-from ..storage.recipes import RecipeStore, materialize_values, recipe_template
-from ..workflows.parameters import fill_trigger_words
+from .runs import StudioRuns
+from ..storage.recipes import RecipeStore
 from ..workflows.slots import (
     SLOT_BASIC,
     SLOT_HELP,
     SLOT_ROLES,
-    apply_slots,
-    parse_lora,
     detect_slots,
     is_ui_workflow,
     list_nodes,
@@ -42,7 +35,6 @@ from ..workflows.slots import (
     node_options_for_slot,
     normalize_workflow,
     read_current_values,
-    resolve_size,
     source_image_slots,
     ANIMA_DROP_NODES,
 )
@@ -137,6 +129,7 @@ class StudioApi:
         character_lookup: Any = None,
         reverse_prompt_tool: Any = None,
         recipe_tool: Any = None,
+        prompt_service: PromptService | None = None,
     ) -> None:
         self.client = client
         self.builder = builder
@@ -150,15 +143,20 @@ class StudioApi:
         self.recipe_tool = recipe_tool
         self.families = families
         self.edit_workflows = edit_workflows
-        self.vision_client = vision_client
-        self.optimizer_client = optimizer_client
-        self.prompt_kb = prompt_kb
-        self.optimize_use_rag = optimize_use_rag
-        self.optimizer_system_prompt = optimizer_system_prompt
-        self.character_lookup = character_lookup
+        self.prompt_service = prompt_service or PromptService(
+            vision=vision_client, optimizer=optimizer_client, kb=prompt_kb,
+            use_rag=optimize_use_rag, auto_sync_db=optimize_use_rag,
+            system_prompt=optimizer_system_prompt, families=families,
+            builder=builder, profiles=profiles, comfy_client=client,
+            character_lookup=character_lookup, recipe_store=store,
+        )
+        self.prompt_kb = self.prompt_service.kb
         self.profiles = profiles
-        self.config_defaults = config_defaults or {}
-        self.auto_trigger_words = auto_trigger_words
+        self.runs = StudioRuns(
+            client=client, store=store, builder=builder, output_dir=output_dir, shared=shared,
+            families=families, profiles=profiles, config_defaults=config_defaults or {},
+            auto_trigger_words=auto_trigger_words,
+        )
         # AstrBotConfig（或测试用的 dict）：供「设为默认配方」直接写配置
         self.plugin_config = plugin_config if isinstance(plugin_config, dict) else {}
 
@@ -333,28 +331,10 @@ class StudioApi:
         return _json(self._workflow_payload(name, wf))
 
     async def run_graph(self) -> Any:
-        body = await _body()
-        name = str(body.get("name") or "").strip()
         try:
-            wf = validate_api_workflow(body.get("workflow"))
-            ui = validate_ui_snapshot(body.get("ui_workflow"), wf)
-        except ValueError as e:
-            return _json({"ok": False, "error": str(e)}, 400)
-        prompt_id, error = await self.client.submit_prompt_detail(wf, ui_workflow=ui)
-        if error or not prompt_id:
-            return _json({"ok": False, "error": error or "ComfyUI 未返回任务编号"}, 400)
-        pending = self.shared.setdefault("web_pending_runs", {})
-        pending[prompt_id] = {
-            "entry": "graph",
-            "workflow": name,
-            "prompt": "",
-            "values": {},
-            "recipe": {},
-        }
-        if len(pending) > 64:
-            for old_id in list(pending)[:-64]:
-                pending.pop(old_id, None)
-        return _json({"ok": True, "prompt_id": prompt_id})
+            return _json(await self.runs.run_graph(await _body()))
+        except ValueError as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
 
     async def import_from_history(self) -> Any:
         body = await _body()
@@ -689,190 +669,21 @@ class StudioApi:
         return _json({"ok": True, "name": name, "removed": removed})
 
     async def generate(self) -> Any:
-        body = await _body()
-        prompt = str(body.get("prompt") or "").strip()
-        if not prompt:
-            return _json({"ok": False, "error": "prompt 不能为空"})
-        recipe_name = str(body.get("recipe") or "").strip()
-        recipe = self.store.get(recipe_name) if recipe_name else self.store.default()
-        if recipe is None:
-            return _json({"ok": False, "error": "还没有配方，请先导入工作流并保存配方"})
-        family = self.families.resolve_recipe(recipe) if self.families else None
-        explicit_family = str(recipe.get("family") or "").strip()
-        has_legacy_route = bool(
-            recipe_template(recipe) and (recipe.get("slots") or {}).get("prompt")
-        )
-        if explicit_family and family is None and not has_legacy_route:
-            return _json(
-                {
-                    "ok": False,
-                    "error": f"配方引用的模型家族「{explicit_family}」未配置",
-                }
-            )
-        tname = family.workflow if family is not None else recipe_template(recipe)
-        if not tname:
-            return _json({"ok": False, "error": "配方没有模型家族，请重新保存配方"})
         try:
-            wf = self.builder.load_template(tname)
-        except FileNotFoundError:
-            return _json(
-                {
-                    "ok": False,
-                    "error": f"模型家族使用的工作流「{tname}」不存在，请检查配置",
-                }
-            )
-        if family is not None and self.profiles is not None:
-            profile = self.profiles.effective(tname, wf)
-            slots = profile.get("slots") or {}
-            drop_nodes = list(profile.get("drop_nodes") or [])
-        else:
-            slots = recipe.get("slots") or detect_slots(wf)
-            drop_nodes = list(recipe.get("drop_nodes") or [])
-        if not slots.get("prompt"):
-            return _json({"ok": False, "error": f"工作流「{tname}」未指定主提示词节点"})
-
-        seed = body.get("seed")
-        if seed is None:
-            seed = random.randint(0, 2**31 - 1)
-        try:
-            seed = int(seed)
-        except (TypeError, ValueError):
-            return _json({"ok": False, "error": "seed 必须是整数"})
-        if not 0 <= seed <= 2**63 - 1:
-            return _json({"ok": False, "error": "seed 超出允许范围（0 ~ 2^63-1）"})
-        defaults = recipe.get("defaults") or {}
-        loras = body.get("loras") if "loras" in body else body.get("lora")
-        trigger = body.get("trigger_words")
-        overrides = {
-            "prompt": prompt,
-            "seed": seed,
-            "artist": body.get("artist"),
-            "model": body.get("model"),
-            "loras": loras,
-            "width": body.get("width"),
-            "height": body.get("height"),
-            "steps": body.get("steps"),
-            "cfg": body.get("cfg"),
-            "sampler_name": body.get("sampler_name"),
-            "scheduler": body.get("scheduler"),
-            "denoise": body.get("denoise"),
-            "trigger_words": trigger,
-        }
-        values = materialize_values(recipe, overrides)
-        if trigger is not None:
-            values["trigger_words"] = trigger
-        elif "trigger_words" in defaults:
-            values["trigger_words"] = defaults["trigger_words"]
-        values["seed"] = seed
-        # 与机器人 comfyui_generate 保持一致：配方没配的项补插件配置默认值（画师/画质/负向等）
-        for key, val in self.config_defaults.items():
-            if key not in values and val not in (None, "", 0, 0.0, []):
-                values["negative" if key == "negative_prompt" else key] = val
-        if family is not None and (values.get("model") or values.get("loras")):
-            resources = await self.client.generation_resources()
-            names = [str(item.get("name")) for item in parse_lora(values.get("loras")) if item.get("name")]
-            if names:
-                resources = await self.client.selected_lora_metadata(resources, names, require_trusted=self.auto_trigger_words and values.get("trigger_words") is None)
-            values = fill_trigger_words(values, resources, self.auto_trigger_words and bool(slots.get("trigger_words")))
-            error = selection_error(resources, values, family.name,
-                                    getattr(self.client, "resource_family_rules", []))
-            if error:
-                return _json({"ok": False, "error": error}, 400)
-        family_name = family.name if family is not None else explicit_family
-        if body.get("size"):
-            if str(body.get("size")).strip().lower() != "same" and not slots.get("size"):
-                return _json({"ok": False, "error": f"工作流「{tname}」未映射画面大小槽位，无法修改画幅"}, 400)
-            values["width"], values["height"] = resolve_size(
-                int(values["width"]) if values.get("width") else None,
-                int(values["height"]) if values.get("height") else None,
-                str(body.get("size")),
-                presets=recipe.get("size_presets"),
-                family=family_name,
-            )
-        try:
-            apply_slots(
-                wf,
-                slots,
-                values,
-                drop_nodes=drop_nodes,
-                family=family_name,
-            )
-        except ValueError as e:
-            return _json({"ok": False, "error": str(e)}, 400)
-        pid, err = await self.client.submit_prompt_detail(wf)
-        if err:
-            return _json({"ok": False, "error": err})
-        pending_runs = self.shared.setdefault("web_pending_runs", {})
-        pending_runs[pid] = {
-            "values": {
-                k: values.get(k)
-                for k in ("model", "loras", "width", "height", "steps", "cfg", "sampler_name", "scheduler", "denoise", "trigger_words", "seed")
-            },
-            "recipe": recipe,
-            "family": family.name if family is not None else explicit_family,
-            "workflow": tname,
-            "slots": slots,
-            "drop_nodes": drop_nodes,
-            "prompt": prompt,
-        }
-        # 防止浏览器一直提交试跑导致内存中的任务元数据无限增长。
-        if len(pending_runs) > 64:
-            for old_pid in list(pending_runs)[:-64]:
-                pending_runs.pop(old_pid, None)
-        return _json({"ok": True, "prompt_id": pid, "wait_timeout": getattr(self.client, "timeout", 300)})
+            return _json(await self.runs.generate(await _body()))
+        except ValueError as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
 
     async def generate_poll(self) -> Any:
-        pid = _query("pid").strip()
-        if not pid:
-            return _json({"ok": False, "error": "缺少 pid"})
-        cache = self.shared.setdefault("web_result_cache", {})
-        locks = self.shared.setdefault("web_result_locks", {})
-        holder = locks.setdefault(pid, {"lock": asyncio.Lock(), "users": 0})
-        holder["users"] += 1
-        try:
-            async with holder["lock"]:
-                saved = cache.get(pid)
-                if not saved:
-                    history = await asyncio.to_thread(self.store.history_get, pid) or {}
-                    if history.get("local_path") and history.get("filename"):
-                        local = Path(history["local_path"]).resolve()
-                        if local.is_relative_to(self.output_dir.resolve()):
-                            saved = {"path": str(local), "filename": history["filename"]}
-                if saved:
-                    try:
-                        content = await asyncio.to_thread(Path(saved["path"]).read_bytes)
-                        cache[pid] = saved
-                        payload = await asyncio.to_thread(self._image_result, saved["filename"], content)
-                        return _json(payload)
-                    except OSError:
-                        cache.pop(pid, None)
-                result = await self._generate_result(pid)
-                path = result.pop("_local_path", None)
-                if path:
-                    cache[pid] = {"path": path, "filename": result["filename"]}
-                return _json(result)
-        finally:
-            holder["users"] -= 1
-            for old_pid in list(cache)[:-64]:
-                cache.pop(old_pid, None)
-            for old_pid in list(locks):
-                if len(locks) <= 128:
-                    break
-                if not locks[old_pid]["users"]:
-                    locks.pop(old_pid, None)
-
+        return _json(await self.runs.poll(_query("pid").strip()))
 
     async def interrupt(self) -> Any:
         body = await _body()
         pid = str(body.get("prompt_id") or "").strip()
         if not pid:
             return _json({"ok": False, "error": "缺少 prompt_id"}, status=400)
-        pending_runs = self.shared.get("web_pending_runs") or {}
-        if pid not in pending_runs:
-            return _json(
-                {"ok": False, "error": "该任务不属于当前 WebUI 试跑或已经结束"},
-                status=404,
-            )
+        if not self.runs.is_pending(pid):
+            return _json({"ok": False, "error": "该任务不属于当前 WebUI 试跑或已经结束"}, status=404)
         ok = await self.client.interrupt(prompt_id=pid)
         return _json({"ok": ok, "prompt_id": pid})
 
@@ -894,75 +705,6 @@ class StudioApi:
             return _json({"ok": False, "error": str(e)})
         self._refresh_draw_schema()
         return _json({"ok": True, "recipe": saved})
-
-    async def _generate_result(self, pid: str) -> dict:
-        if hasattr(self.client, "wait_for_history"):
-            entry, _ = await self.client.wait_for_history(pid, timeout=min(5.0, self.client.timeout))
-        else:
-            entry = await self.client.get_history_entry(pid)
-        if entry is None:
-            progress = self.client.execution_progress(pid) if hasattr(self.client, "execution_progress") else {}
-            return {"ok": True, "done": False, "progress": progress}
-        st = entry.get("status") or {}
-        if st.get("status_str") == "error":
-            pending_runs = self.shared.get("web_pending_runs") or {}
-            pending_runs.pop(pid, None)
-            return {"ok": True, "done": True, "error": execution_error_message(st)}
-        if st.get("completed") is False:
-            return {"ok": True, "done": False}
-        images = []
-        for node_out in (entry.get("outputs") or {}).values():
-            images.extend(node_out.get("images") or [])
-        if not images:
-            pending_runs = self.shared.get("web_pending_runs") or {}
-            pending = pending_runs.pop(pid, {})
-            if pending.get("entry") == "graph" and st.get("completed"):
-                return {"ok": True, "done": True, "message": "执行完成，无图片输出"}
-            return {"ok": True, "done": True, "error": "执行完成但无输出图片"}
-        img = next((item for item in images if item.get("type", "output") == "output"), images[-1])
-        content = await self.client.download_image(
-            img["filename"], img.get("subfolder", ""), image_type=img.get("type", "output")
-        )
-        if not content:
-            return {"ok": True, "done": True, "error": f"图片下载失败: {img['filename']}"}
-        try:
-            local_path = await asyncio.to_thread(save_image, self.output_dir, img["filename"], content)
-        except (ValueError, OSError) as e:
-            return {"ok": True, "done": True, "error": f"图片本地保存失败: {e}"}
-        pending_runs = self.shared.get("web_pending_runs") or {}
-        pending = pending_runs.get(pid) or {}
-        recipe = pending.get("recipe") or {}
-        values = pending.get("values") or {}
-        if pending or await asyncio.to_thread(self.store.history_get, pid) is None:
-            await asyncio.to_thread(
-                self.store.save_history,
-                {
-                    "prompt_id": pid,
-                    "entry": pending.get("entry") or "recipe",
-                    "family": pending.get("family") or recipe.get("family") or "",
-                    "recipe": recipe.get("name"),
-                    "recipe_id": recipe.get("id"),
-                    "workflow": pending.get("workflow") or recipe_template(recipe),
-                    "slots": pending.get("slots") or recipe.get("slots") or {},
-                    "drop_nodes": pending.get("drop_nodes") or recipe.get("drop_nodes") or [],
-                    "prompt": pending.get("prompt") or "",
-                    "values": {
-                        k: v
-                        for k, v in values.items()
-                        if v is not None and (v != "" or k == "trigger_words") and (v != [] or k == "loras")
-                    },
-                    "filename": img["filename"],
-                    "local_path": str(local_path),
-                },
-            )
-        pending_runs.pop(pid, None)
-        img_result = await asyncio.to_thread(self._image_result, img["filename"], content)
-        return {**img_result, "_local_path": str(local_path)}
-
-    @staticmethod
-    def _image_result(filename: str, content: bytes) -> dict:
-        return {"ok": True, "done": True, "filename": filename,
-                "data_url": f"data:{image_media_type(content, filename)};base64," + base64.b64encode(content).decode("ascii")}
 
     async def interrogate(self) -> Any:
         data = await _body()
@@ -994,24 +736,8 @@ class StudioApi:
         if len(image_bytes) > 25 * 1024 * 1024:
             return _json({"ok": False, "error": "图片不能超过 25 MiB"}, 400)
 
-        style = str(data.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural", "critique"}:
-            return _json({"ok": False, "error": "style 仅支持 auto、danbooru、natural 或 critique"}, 400)
-        model_family = str(data.get("model_family") or "").strip()
-        focus = str(data.get("focus") or "").strip()
-        read_metadata = _as_bool(data.get("read_metadata", True), default=True)
-
         try:
-            result = await reverse_prompt(
-                image_path=image_path,
-                image_bytes=image_bytes,
-                style=style,
-                model_family=model_family,
-                focus=focus,
-                read_metadata=read_metadata,
-                families=self.families,
-                vision=self.vision_client,
-            )
+            result = await self.prompt_service.reverse(data, image_path, image_bytes)
             return _json({"ok": True, **result})
         except ValueError as exc:
             return _json({"ok": False, "error": str(exc)}, 400)
@@ -1021,44 +747,8 @@ class StudioApi:
 
     async def optimize_prompt_api(self) -> Any:
         data = await _body()
-        idea = str(data.get("idea") or data.get("prompt") or "").strip()
-        if not idea:
-            return _json({"ok": False, "error": "请提供要优化的画面想法（idea）"}, 400)
-        style = str(data.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural", "critique"}:
-            return _json({"ok": False, "error": "style 仅支持 auto、danbooru、natural 或 critique"}, 400)
-        language = str(data.get("language") or "auto").strip().lower()
-        model_family = str(data.get("model_family") or "").strip()
-        trigger_words = str(data.get("trigger_words") or "").strip()
-        artist_hint = str(data.get("artist_hint") or "").strip()
-        aspect_hint = str(data.get("aspect_hint") or "").strip()
-        focus = str(data.get("focus") or "").strip()
-        use_rag = _as_bool(data.get("use_rag", self.optimize_use_rag), default=self.optimize_use_rag)
-        client = self.optimizer_client if (self.optimizer_client and self.optimizer_client.is_configured()) else self.vision_client
         try:
-            result = await optimize_prompt(
-                idea=idea,
-                model_family=model_family,
-                style=style,
-                language=language,
-                trigger_words=trigger_words,
-                artist_hint=artist_hint,
-                aspect_hint=aspect_hint,
-                focus=focus,
-                loras=data.get("loras"),
-                recipe=str(data.get("recipe") or "").strip(),
-                recipe_store=self.store,
-                use_rag=use_rag,
-                auto_sync_kb=self.optimize_use_rag,
-                families=self.families,
-                builder=self.builder,
-                profiles=self.profiles,
-                comfy_client=self.client,
-                character_lookup=self.character_lookup,
-                client=client,
-                kb=self.prompt_kb,
-                system_prompt_override=self.optimizer_system_prompt,
-            )
+            result = await self.prompt_service.optimize(data)
             return _json({"ok": True, **result})
         except ValueError as exc:
             return _json({"ok": False, "error": str(exc)}, 400)
@@ -1088,7 +778,7 @@ class StudioApi:
         if self.prompt_kb is None:
             return _json({"ok": False, "error": "本地词库未初始化"}, 400)
         data = await _body()
-        force = _as_bool(data.get("force", False))
+        force = as_bool(data.get("force", False))
         try:
             stats = await asyncio.to_thread(self.prompt_kb.sync_all, force)
             return _json({"ok": True, "stats": stats})
@@ -1113,12 +803,7 @@ def register_web_apis(
     plugin_config: Any = None,
     auto_trigger_words: bool = False,
     edit_workflows: EditWorkflowRegistry | None = None,
-    vision_client: VisionInterrogateClient | None = None,
-    optimizer_client: VisionInterrogateClient | None = None,
-    prompt_kb: PromptKnowledgeBase | None = None,
-    optimize_use_rag: bool = True,
-    optimizer_system_prompt: str = "",
-    character_lookup: Any = None,
+    prompt_service: PromptService | None = None,
     reverse_prompt_tool: Any = None,
     recipe_tool: Any = None,
 ) -> None:
@@ -1140,12 +825,7 @@ def register_web_apis(
         plugin_config=plugin_config,
         auto_trigger_words=auto_trigger_words,
         edit_workflows=edit_workflows,
-        vision_client=vision_client,
-        optimizer_client=optimizer_client,
-        prompt_kb=prompt_kb,
-        optimize_use_rag=optimize_use_rag,
-        optimizer_system_prompt=optimizer_system_prompt,
-        character_lookup=character_lookup,
+        prompt_service=prompt_service,
         reverse_prompt_tool=reverse_prompt_tool,
         recipe_tool=recipe_tool,
     )

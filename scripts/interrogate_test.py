@@ -313,6 +313,11 @@ async def test_tool_and_studio_api():
             assert status == 200 and payload["ok"] is True
             assert payload["source"] == "metadata" and payload["format"] == "a1111"
 
+            # 审图必须检查图像内容，即使源图附带提示词元数据。
+            body["style"] = "critique"
+            status, payload = await api.interrogate()
+            assert status == 200 and payload["source"] == "vision" and payload["style"] == "critique"
+
             body.clear()
             body.update({
                 "image_data": base64.b64encode(_make_png()).decode("ascii"),

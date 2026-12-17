@@ -14,6 +14,7 @@ import httpx
 
 import smoke_test  # noqa: F401 - offline AstrBot fixtures
 from comfyflow.clients.comfyui import ComfyUIClient
+from comfyflow.resources.model_inventory import node_resource_snapshot
 from comfyflow.storage.images import manage_cache, save_image
 from comfyflow.workflows.registry import WorkflowProfileStore
 from comfyflow.workflows.slots import apply_slots, detect_slots
@@ -337,7 +338,25 @@ def graph_recognition(root: Path) -> None:
     assert profiles.effective("manual", ambiguous)["slots"]["prompt"]["node"] == "2"
 
 
+def test_node_resource_snapshot() -> None:
+    # 自定义加载器可能比原生加载器更早出现在返回值中，并使用不同斜杠。
+    resources, available = node_resource_snapshot({
+        "Custom": {"input": {"optional": {"unet_name": [["dir/a.gguf"]], "vae_name": [[]]}}},
+        "UNETLoader": {"input": {"required": {"unet_name": [[r"dir\a.gguf"]]}}},
+        "CLIPLoader": {"input": {"required": {"clip_name": ["STRING"]}}},
+        "Power Lora Loader (rgthree)": {"input": {"required": {
+            "lora_1": {"lora": [["None", "a.safetensors", "a.safetensors"]]},
+            "lora_2": [["a.safetensors", "b.pt"]],
+        }}},
+    })
+    assert available == {"unet_name", "vae_name"}
+    assert resources["unet_name"] == [r"dir\a.gguf"]
+    assert resources["lora_name"] == ["a.safetensors", "b.pt"]
+    assert resources["vae_name"] == resources["clip_name"] == []
+
+
 async def main() -> None:
+    test_node_resource_snapshot()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         image_retention(root / "images")

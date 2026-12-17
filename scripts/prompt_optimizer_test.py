@@ -16,6 +16,8 @@ import httpx
 import smoke_test  # noqa: F401 - installs AstrBot stubs when absent
 from comfyflow.clients.vision import VisionInterrogateClient
 from comfyflow.resources.prompt_db import PromptKnowledgeBase, clean_nai_syntax, init_schema
+from comfyflow.resources.prompt_service import PromptService
+from comfyflow.resources.prompt_guides import build_prompt_guide
 from comfyflow.resources.prompt_optimizer import (
     format_optimize_prompt_result,
     optimize_prompt,
@@ -161,6 +163,16 @@ async def test_optimize_direct_cloud_api_and_tool():
             assert res["size"] == "portrait"
             assert "snowing, winter, breath vapor" in seen_bodies[-1]["messages"][1]["content"]
 
+            assert res["injected"]["craft_segments"] == ["core", "light"]
+            assert "冷暖光" in seen_bodies[-1]["messages"][0]["content"]
+            custom = await optimize_prompt(
+                idea="双人逆光", model_family="anima", families=families, client=client,
+                kb=kb, system_prompt_override="Custom rules",
+            )
+            assert seen_bodies[-1]["messages"][0]["content"] == "Custom rules"
+            assert not custom["injected"]["guide"]
+            assert custom["injected"]["guide_segments"] == custom["injected"]["craft_segments"] == []
+
             # 2) Explicit artist_hint allows artist output
             res_artist = await optimize_prompt(
                 idea="下雪天少女",
@@ -173,13 +185,14 @@ async def test_optimize_direct_cloud_api_and_tool():
             assert res_artist["artist"] == "@unrequested_artist"
 
             # 3) Fused ComfyuiReversePromptTool in mode="optimize" (and auto with idea)
-            tool = ComfyuiReversePromptTool(
-                vision=client,
-                prompt_kb=kb,
-                output_dir=root,
-                shared={},
-                families=families,
+            store = RecipeStore(root)
+            builder = WorkflowBuilder(Path(__file__).resolve().parents[1])
+            service = PromptService(
+                vision=client, optimizer=VisionInterrogateClient(), kb=kb, families=families,
+                builder=builder, recipe_store=store,
             )
+            tool = ComfyuiReversePromptTool(prompt_service=service, output_dir=root)
+            assert tool.prompt_service is service
             tool.refresh_schema()
             ctx = SimpleNamespace(
                 context=SimpleNamespace(
@@ -200,9 +213,9 @@ async def test_optimize_direct_cloud_api_and_tool():
             assert "请先审阅以上优化结果" in text_out
             assert "本地二次元词库命中" in text_out
 
+            assert "Prompt Craft" in seen_bodies[-1]["messages"][0]["content"]
+
             # 4) Studio API routes: optimize + db stats + db search
-            store = RecipeStore(root)
-            builder = WorkflowBuilder(Path(__file__).resolve().parents[1])
             studio = webapi_module.StudioApi(
                 client=SimpleNamespace(),
                 builder=builder,
@@ -210,10 +223,9 @@ async def test_optimize_direct_cloud_api_and_tool():
                 output_dir=root,
                 shared={},
                 families=families,
-                vision_client=client,
-                prompt_kb=kb,
+                prompt_service=service,
             )
-            body = {"idea": "下雪天少女", "model_family": "anima", "trigger_words": "femme soeur"}
+            body = {"idea": "下雪天少女", "focus": "玻璃倒影", "model_family": "anima", "trigger_words": "femme soeur"}
 
             async def fake_body():
                 return dict(body)
@@ -230,6 +242,20 @@ async def test_optimize_direct_cloud_api_and_tool():
                 op_code, op_payload = await studio.optimize_prompt_api()
                 assert op_code == 200 and op_payload["ok"] is True
                 assert "silver hair" in op_payload["positive"]
+                assert op_payload["injected"]["craft_segments"] == ["core", "optics"]
+                assert "雨痕附着玻璃" in seen_bodies[-1]["messages"][0]["content"]
+                assert studio.prompt_service is tool.prompt_service
+                body["use_rag"] = "false"
+                await tool.call(ctx, mode="optimize", **body)
+                tool_messages = seen_bodies[-1]["messages"]
+                status, payload = await studio.optimize_prompt_api()
+                assert status == 200 and payload["injected"]["rag_status"] == "disabled"
+                assert seen_bodies[-1]["messages"] == tool_messages
+                count = len(seen_bodies)
+                body["style"] = "critique"
+                status, payload = await studio.optimize_prompt_api()
+                assert status == 400 and payload["error"] in await tool.call(ctx, mode="optimize", **body)
+                assert len(seen_bodies) == count
         finally:
             await client.close()
 
@@ -380,10 +406,34 @@ async def test_rich_injection_and_kb_mirror_autobuild():
     print("  rich guide/workflow/LoRA/character injection + mirror self-build KB OK")
 
 
+def test_prompt_craft_guides():
+    for engine in ("anima", "moss", "sdxl_booru", "flux", "natural_en", "natural_zh"):
+        simple, _, keys = build_prompt_guide(engine, idea="quiet cafe")
+        assert keys == ("core",) and len(simple) <= 4000
+        rich, _, keys = build_prompt_guide(
+            engine, idea="双人四格漫画海报，标题“出发”，奔跑", focus="玻璃倒影",
+        )
+        assert keys == ("core", "optics", "panels", "type")
+        assert "雨痕附着玻璃" in rich and "雨痕附着玻璃" not in simple
+        assert len(rich) <= 7200
+    for idea, topic in (
+        ("双人", "cast"), ("奔跑", "motion"), ("金属", "material"),
+        ("逆光", "light"), ("空景", "scale"), ("强透视", "camera"),
+    ):
+        assert build_prompt_guide("flux", idea=idea)[2] == ("core", topic)
+    assert build_prompt_guide("anima", idea="山谷", aspect_hint="21:9")[2] == ("core", "camera")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        (base / "flux-prompting.md").write_text("local guide", encoding="utf8")
+        assert build_prompt_guide("flux", base, idea="倒影") == ("local guide", ("core", "blocks", "director"), ())
+    print("  Prompt Craft topics, budget and custom references OK")
+
+
 async def main():
     print("Running prompt optimizer tests...")
     test_prompt_kb_search_and_rag()
     test_engine_resolution()
+    test_prompt_craft_guides()
     await test_optimize_direct_cloud_api_and_tool()
     await test_rich_injection_and_kb_mirror_autobuild()
     print("All prompt optimizer tests passed!")

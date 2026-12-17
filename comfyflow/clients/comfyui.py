@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import html
 import json
 import mimetypes
-import re
 import struct
 import time
 from pathlib import Path, PurePosixPath
@@ -24,7 +22,15 @@ import httpx
 
 from astrbot.api import logger
 from ..resources.catalog import infer_family
-from ..paths import PLUGIN_DIR
+from ..resources.model_inventory import model_names, model_metadata, node_resource_snapshot
+from ..resources.lora_metadata import (
+    MODEL_EXTS,
+    civitai_item_metadata,
+    extract_trigger_words,
+    index_lora_manager_items,
+    lora_key_variants,
+    normalize_lora_metadata,
+)
 
 # ZeroTier 虚拟局域网偶尔抽风（瞬时丢包/路径切换），这类连接级异常可安全重试：
 # - ConnectError/ConnectTimeout：TCP 连接未建立，请求肯定没发出去，重试无副作用
@@ -44,62 +50,12 @@ RETRY_ATTEMPTS = 3
 RETRY_BACKOFF = 0.8
 
 
-# /object_info 中各节点类的资源字段（class_type -> 字段名）
-RESOURCE_FIELDS: dict[str, str] = {
-    "UNETLoader": "unet_name",
-    "UNETLoaderGGUF": "unet_name",
-    "UnetLoaderGGUF": "unet_name",
-    "CheckpointLoaderSimple": "unet_name",
-    "CheckpointLoader": "unet_name",
-    "LoraLoaderModelOnly": "lora_name",
-    "LoraLoader": "lora_name",
-    "LoraLoaderModelOnly (rgthree)": "lora_name",
-    "CLIPLoader": "clip_name",
-    "VAELoader": "vae_name",
-}
-
-# ComfyUI 自带节点和常见自定义节点使用的资源输入名。按输入名扫描比只按
-# class_type 扫描更耐用，同时仍限制在明确的模型字段，避免把普通字符串选项混进清单。
-RESOURCE_INPUT_TARGETS: dict[str, str] = {
-    "unet_name": "unet_name",
-    "ckpt_name": "unet_name",
-    "lora_name": "lora_name",
-    "clip_name": "clip_name",
-    "vae_name": "vae_name",
-}
-
-# rgthree 的 Power Lora Loader：插槽字段 lora_1..lora_N 里也提供可选 LoRA 列表
-POWER_LORA_CLASS = "Power Lora Loader (rgthree)"
-# 模型文件扩展名（识别 object_info 里的资源文件名）
-MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".sft", ".bin", ".gguf")
-
 # /models 使用注册分类名。旧版 ComfyUI 使用 unet 与 clip。
 _LEGACY_MODEL_FOLDERS = {"unet": "diffusion_models", "clip": "text_encoders"}
-_NATIVE_MODEL_LOADERS = ("UNETLoader", "CheckpointLoaderSimple", "CheckpointLoader")
 
 
 LORA_MANAGER_NEGATIVE_RETRY_SECONDS = 60.0
 CIVITAI_LORA_CACHE_SECONDS = 24 * 60 * 60
-
-
-def _model_path_key(name: str) -> str:
-    """仅合并路径分隔符不同的别名，保留文件名的原始大小写。"""
-    return name.replace("\\", "/")
-
-
-def _model_names(names: list[str]) -> list[str]:
-    unique = {}
-    for name in names:
-        unique.setdefault(_model_path_key(name), name)
-    return list(unique.values())
-
-
-def _model_metadata(metadata: dict, names: list[str]) -> dict:
-    by_path = {_model_path_key(name): info for name, info in metadata.items()}
-    return {
-        name: metadata.get(name, by_path[_model_path_key(name)])
-        for name in names if _model_path_key(name) in by_path
-    }
 
 
 def safe_output_path(output_dir: Path, filename: str) -> Path:
@@ -682,241 +638,9 @@ class ComfyUIClient:
     # LoRA Manager metadata: remote ComfyUI plugin API, optional
     # ------------------------------------------------------------------
 
-    _LORA_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
-        "style": ("style", "styles", "风格", "画风"),
-        "character": ("character", "characters", "角色", "人物"),
-        "concept": ("concept", "concepts", "概念"),
-        "outfit": ("outfit", "clothing", "服装", "穿搭"),
-        "pose": ("pose", "poses", "姿势"),
-        "background": ("background", "背景"),
-        "effect": ("effect", "effects", "特效"),
-        "object": ("object", "物体"),
-    }
-
-    @staticmethod
-    def _metadata_values(value: Any) -> list[str]:
-        if isinstance(value, (list, tuple, set)):
-            values = value
-        elif isinstance(value, str):
-            text = value.strip()
-            if not text:
-                return []
-            try:
-                parsed = json.loads(text)
-            except (TypeError, ValueError):
-                parsed = None
-            if isinstance(parsed, list):
-                values = parsed
-            else:
-                values = text.split(",")
-        else:
-            return []
-        result: list[str] = []
-        for item in values:
-            text = str(item or "").strip(" \ufeff\u200b\u200c")
-            if text and text not in result:
-                result.append(text)
-        return result
-
-    @staticmethod
-    def _clean_description(value: Any, limit: int | None = None) -> str:
-        if value is None:
-            return ""
-        text = html.unescape(re.sub(r"<[^>]+>", " ", str(value)))
-        text = re.sub(r"\s+", " ", text).strip()
-        if limit is None or limit <= 0 or len(text) <= limit:
-            return text
-        return text[:limit].rstrip() + "…"
-
-    @classmethod
-    def _lora_categories(cls, tags: list[str]) -> list[str]:
-        categories: list[str] = []
-        for tag in tags:
-            lowered = tag.casefold().strip()
-            for category, aliases in cls._LORA_CATEGORY_ALIASES.items():
-                if any(lowered == alias.casefold() for alias in aliases):
-                    if category not in categories:
-                        categories.append(category)
-                    break
-        return categories
-
-    @staticmethod
-    def _usage_tips(value: Any) -> dict | str | None:
-        if isinstance(value, dict):
-            return value or None
-        if isinstance(value, str):
-            text = value.strip()
-            if not text:
-                return None
-            try:
-                parsed = json.loads(text)
-            except (TypeError, ValueError):
-                return ComfyUIClient._clean_description(text, 4000)
-            if isinstance(parsed, dict):
-                return parsed or None
-            return ComfyUIClient._clean_description(text, 4000)
-        return None
-
-    @classmethod
-    def normalize_lora_metadata(
-        cls, metadata: dict | None, fallback: dict | None = None
-    ) -> dict:
-        """Convert LoRA Manager/Civitai metadata into a small LLM-safe record."""
-        metadata = metadata if isinstance(metadata, dict) else {}
-        fallback = fallback if isinstance(fallback, dict) else {}
-        civitai = metadata.get("civitai")
-        civitai = civitai if isinstance(civitai, dict) else {}
-        civitai_model = civitai.get("model")
-        civitai_model = civitai_model if isinstance(civitai_model, dict) else {}
-
-        tags: list[str] = []
-        for value in (
-            metadata.get("tags"),
-            civitai_model.get("tags"),
-            civitai.get("tags"),
-            fallback.get("tags"),
-        ):
-            for tag in cls._metadata_values(value):
-                if tag not in tags:
-                    tags.append(tag)
-
-        trigger_words: list[str] = []
-        for value in (
-            civitai.get("trainedWords"),
-            metadata.get("trainedWords"),
-            fallback.get("trigger_words"),
-        ):
-            for word in cls._metadata_values(value):
-                if word not in trigger_words:
-                    trigger_words.append(word)
-
-        categories = cls._lora_categories(tags)
-        for value in (
-            metadata.get("categories"),
-            metadata.get("category"),
-            civitai_model.get("categories"),
-            civitai_model.get("category"),
-        ):
-            for category in cls._metadata_values(value):
-                if category not in categories:
-                    categories.append(category)
-        for category in cls._metadata_values(fallback.get("categories")):
-            if category not in categories:
-                categories.append(category)
-
-        description = (
-            metadata.get("modelDescription")
-            or civitai_model.get("description")
-            or metadata.get("description")
-            or civitai.get("description")
-            or fallback.get("description")
-        )
-        usage_tips = cls._usage_tips(
-            metadata.get("usage_tips") or fallback.get("usage_tips")
-        )
-        notes = cls._clean_description(
-            metadata.get("notes") or fallback.get("notes"), 6000
-        )
-        base_model = (
-            metadata.get("base_model")
-            or metadata.get("baseModel")
-            or metadata.get("ss_base_model_version")
-            or metadata.get("modelspec.architecture")
-            or civitai.get("baseModel")
-            or fallback.get("base_model")
-        )
-        model_name = (
-            metadata.get("model_name")
-            or civitai_model.get("name")
-            or fallback.get("model_name")
-        )
-        source = (
-            metadata.get("_source")
-            or metadata.get("metadata_source")
-            or fallback.get("source")
-            or ("lora_manager" if metadata else "")
-        )
-
-        result: dict[str, Any] = {}
-        if trigger_words:
-            # Explicit trigger words (Civitai trainedWords / ss_activation_tags) can exceed 12 on multi-character packs.
-            cap = cls.TRIGGER_TOP_N if source in {"tag_frequency", "dataset"} else 64
-            result["trigger_words"] = trigger_words[:cap]
-        if source:
-            result["source"] = source
-        if categories:
-            result["categories"] = categories
-        if tags:
-            result["tags"] = tags[:64]
-        if model_name:
-            result["model_name"] = cls._clean_description(model_name, 200)
-        if base_model:
-            result["base_model"] = cls._clean_description(base_model, 120)
-        description = cls._clean_description(description, 6000)
-        if description:
-            result["description"] = description
-        if usage_tips:
-            result["usage_tips"] = usage_tips
-        if notes:
-            result["notes"] = notes
-        return result
-
-    @classmethod
-    def _civitai_item_metadata(cls, item: dict) -> dict:
-        version = (item.get("modelVersions") or [{}])[0]
-        if not isinstance(version, dict):
-            version = {}
-        model = {
-            "name": item.get("name") or "",
-            "description": item.get("description") or "",
-            "tags": item.get("tags") or [],
-            "type": item.get("type") or "",
-        }
-        return {
-            "_source": "civitai",
-            "model_name": item.get("name") or "",
-            "base_model": version.get("baseModel") or "",
-            "modelDescription": item.get("description") or "",
-            "tags": item.get("tags") or [],
-            "civitai": {
-                "type": item.get("type") or version.get("type") or "",
-                "baseModel": version.get("baseModel") or "",
-                "trainedWords": version.get("trainedWords") or [],
-                "description": version.get("description") or "",
-                "model": model,
-            },
-        }
-
-    @staticmethod
-    def _lora_key_variants(value: Any) -> list[str]:
-        text = str(value or "").replace("\\", "/").strip().strip("/")
-        if not text:
-            return []
-        lowered = text.casefold()
-        base = lowered.rsplit("/", 1)[-1]
-        stem = base
-        for ext in MODEL_EXTS:
-            if stem.endswith(ext):
-                stem = stem[: -len(ext)]
-                break
-        return list(dict.fromkeys((lowered, base, stem)))
-
-    @classmethod
-    def _index_lora_manager_items(cls, items: list[dict]) -> dict[str, dict]:
-        index: dict[str, dict] = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            metadata = item.get("metadata")
-            if isinstance(metadata, dict):
-                merged = dict(metadata)
-                for key, value in item.items():
-                    merged.setdefault(key, value)
-                item = merged
-            for field in ("file_path", "relative_path", "file_name", "model_name", "name"):
-                for key in cls._lora_key_variants(item.get(field)):
-                    index.setdefault(key, item)
-        return index
+    # 兼容已有调用方通过客户端访问的两个解析入口。
+    normalize_lora_metadata = staticmethod(normalize_lora_metadata)
+    _extract_trigger_words = staticmethod(extract_trigger_words)
 
     def _lora_manager_probe_allowed(self) -> bool:
         if not self.lora_manager_enabled:
@@ -998,7 +722,7 @@ class ComfyUIClient:
                         items.extend(page_items)
 
             self._set_lora_manager_available(True)
-            indexed = self._index_lora_manager_items(items)
+            indexed = index_lora_manager_items(items)
             self._lora_manager_catalog_cache = indexed
             self._lora_manager_catalog_at = time.monotonic()
             return indexed
@@ -1040,7 +764,7 @@ class ComfyUIClient:
         catalog_entry: dict | None = None
         if self._lora_manager_available is not False:
             catalog = await self.get_lora_manager_catalog()
-            for key in self._lora_key_variants(filename):
+            for key in lora_key_variants(filename):
                 if key in catalog:
                     catalog_entry = catalog[key]
                     break
@@ -1091,93 +815,6 @@ class ComfyUIClient:
     # LoRA 触发词：从 safetensors 头部元数据提取，随清单缓存
     # ------------------------------------------------------------------
 
-    # 触发词候选元数据键（civitai 训练器写入 __metadata__）
-    TRIGGER_KEYS = ("ss_activation_tags", "ss_tag_frequency", "ss_dataset_tags")
-    # tag_frequency 按出现次数取 top N 展示
-    TRIGGER_TOP_N = 12
-
-    # 通用 danbooru 标签黑名单：出现在 ss_tag_frequency 高频区但不是风格触发词。
-    # 这些 tag 几乎出现在所有训练集里，作为"触发词"只会污染提示词。
-    _GENERIC_TAG_BLACKLIST: set[str] = {
-        "1girl", "1boy", "solo", "looking at viewer", "smile", "open mouth",
-        "closed mouth", "blush", "simple background", "white background",
-        "long hair", "short hair", "black hair", "blonde hair", "brown hair",
-        "blue eyes", "red eyes", "green eyes", "brown eyes", "purple eyes",
-        "bangs", "hair between eyes", "upper body", "full body", "close-up",
-        "breasts", "large breasts", "small breasts", "medium breasts",
-        "sitting", "standing", "lying", "kneeling", "walking",
-        "outdoors", "indoors", "sky", "cloudy sky", "blue sky",
-        "shirt", "skirt", "dress", "pants", "shoes", "socks",
-        "gloves", "hat", "glasses", "jewelry", "hair ornament",
-        "collared shirt", "long sleeves", "short sleeves", "sleeveless",
-        "bare shoulders", "bare legs", "bare arms", "barefoot",
-        "blush stickers", "hetero", "twintails", "ponytail",
-        "artwork", "official art", "highres", "lowres",
-    }
-
-    @staticmethod
-    def _extract_trigger_words(meta: dict | None) -> tuple[list[str], str]:
-        """从 safetensors 头部元数据提取 LoRA 触发词。
-
-        优先级：ss_activation_tags（作者显式指定）> ss_tag_frequency（按频率 top N）
-        > ss_dataset_tags（训练集全部 tag 截断）。返回 (触发词列表, 来源标识)。
-
-        ss_tag_frequency 回退时会过滤通用 danbooru 标签，只保留可能为
-        风格/角色触发词的 tag。频率极低（≤1）的也排除。
-        """
-        if not meta:
-            return [], ""
-
-        def _clean(tag: str) -> str:
-            # 清洗训练器写入的脏字符（BOM/零宽/空白）
-            return tag.strip(" \ufeff\u200b\u200c").strip()
-
-        activation = meta.get("ss_activation_tags")
-        if activation:
-            tags = [_clean(t) for t in str(activation).split(",") if _clean(t)]
-            if tags:
-                return tags, "activation"
-        freq = meta.get("ss_tag_frequency")
-        if freq:
-            try:
-                data = json.loads(freq) if isinstance(freq, str) else freq
-                if isinstance(data, dict):
-                    def _cnt(v: Any) -> float:
-                        try:
-                            return float(v)
-                        except (TypeError, ValueError):
-                            return 0.0
-                    counts: dict[str, float] = {}
-                    for k, v in data.items():
-                        if isinstance(v, dict):
-                            # kohya 标准格式: {class: {tag: count}}，合并各 class
-                            for t, c in v.items():
-                                t = _clean(t)
-                                if t:
-                                    counts[t] = counts.get(t, 0.0) + _cnt(c)
-                        else:
-                            k = _clean(k)
-                            if k:
-                                counts[k] = counts.get(k, 0.0) + _cnt(v)
-                    # 过滤通用标签 + 频率 ≤1 的杂项
-                    bl = ComfyUIClient._GENERIC_TAG_BLACKLIST
-                    ranked = sorted(counts.items(), key=lambda x: x[1], reverse=True)
-                    tags = [
-                        t
-                        for t, c in ranked[: ComfyUIClient.TRIGGER_TOP_N]
-                        if c > 1 and t not in bl
-                    ]
-                    if tags:
-                        return tags, "tag_frequency"
-            except (ValueError, TypeError):
-                pass
-        dataset = meta.get("ss_dataset_tags")
-        if dataset:
-            tags = [_clean(t) for t in str(dataset).split(",") if _clean(t)]
-            if tags:
-                return tags[: ComfyUIClient.TRIGGER_TOP_N], "dataset"
-        return [], ""
-
     async def _fetch_lora_trigger_words(
         self,
         lora_names: list[str],
@@ -1199,7 +836,7 @@ class ComfyUIClient:
             async with sem:
                 # LoRA Manager 的 /list 已经带有 sidecar/Civitai 元数据。
                 manager_meta = None
-                for key in self._lora_key_variants(name):
+                for key in lora_key_variants(name):
                     manager_meta = lora_manager_catalog.get(key)
                     if manager_meta:
                         break
@@ -1281,10 +918,10 @@ class ComfyUIClient:
                             if local_family and online_family and local_family != online_family:
                                 continue
                             civitai_info = self.normalize_lora_metadata(
-                                self._civitai_item_metadata(item), fallback=info
+                                civitai_item_metadata(item), fallback=info
                             )
                             if civitai_info:
-                                selected = self._civitai_item_metadata(item)
+                                selected = civitai_item_metadata(item)
                                 out[name] = self.normalize_lora_metadata(
                                     selected, fallback=info
                                 )
@@ -1450,65 +1087,6 @@ class ComfyUIClient:
     # 模型/LoRA/CLIP 资源清单：自动同步 + 本地缓存
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _extract_resources(obj: dict) -> dict[str, list[str]]:
-        """从 /object_info 提取各节点类的资源清单。"""
-        out: dict[str, list[str]] = {
-            "unet_name": [],
-            "lora_name": [],
-            "clip_name": [],
-            "vae_name": [],
-        }
-        seen = {field: set() for field in out}
-
-        def append_options(target: str, raw: Any) -> None:
-            if not isinstance(raw, list) or not raw:
-                return
-            options = raw[0] if isinstance(raw[0], list) else []
-            for value in options:
-                if isinstance(value, str) and value and value not in seen[target]:
-                    seen[target].add(value)
-                    out[target].append(value)
-
-        # 同时扫 required/optional，兼容自定义节点把模型选择器声明在 optional 的情况。
-        # 提交时保留标准加载器接受的路径写法，自定义节点可能返回另一种斜杠。
-        for node_type in dict.fromkeys((*_NATIVE_MODEL_LOADERS, *obj)):
-            info = obj.get(node_type)
-            if not isinstance(info, dict):
-                continue
-            inputs = info.get("input") or {}
-            for section in (inputs.get("required") or {}, inputs.get("optional") or {}):
-                if not isinstance(section, dict):
-                    continue
-                for input_name, target in RESOURCE_INPUT_TARGETS.items():
-                    if input_name in section:
-                        append_options(target, section[input_name])
-
-        # rgthree 的 Power Lora Loader：lora 插槽是嵌套结构（如 lora_1 里含 "lora": [[...]]），
-        # 递归收集所有含 lora 键名的模型文件名
-        pl = obj.get(POWER_LORA_CLASS, {})
-        for key, val in pl.get("input", {}).get("required", {}).items():
-            if "lora" not in key.lower():
-                continue
-            if (
-                isinstance(val, list)
-                and val
-                and isinstance(val[0], list)
-            ):
-                for name in val[0]:
-                    if isinstance(name, str) and name.casefold().endswith(MODEL_EXTS) and name not in out["lora_name"]:
-                        out["lora_name"].append(name)
-            elif isinstance(val, dict):
-                for sub_key, sub_val in val.items():
-                    if "lora" not in sub_key.lower():
-                        continue
-                    if isinstance(sub_val, list) and sub_val and isinstance(sub_val[0], list):
-                        for name in sub_val[0]:
-                            if isinstance(name, str) and name.casefold().endswith(MODEL_EXTS) and name not in out["lora_name"]:
-                                out["lora_name"].append(name)
-        out["unet_name"] = _model_names(out["unet_name"])
-        return out
-
     def _load_cache(self) -> dict | None:
         if not self.cache_file:
             return self._memory_cache
@@ -1565,7 +1143,7 @@ class ComfyUIClient:
             obj = await self.get_object_info()
             if not obj:
                 return None
-            resources = self._extract_resources(obj)
+            resources, _ = node_resource_snapshot(obj)
             try:
                 embeddings = await self.get_embeddings()
                 resources["embeddings"] = embeddings or []
@@ -1741,21 +1319,7 @@ class ComfyUIClient:
         except TimeoutError:
             self._object_info_slow_until = time.monotonic() + 300.0
             obj = None
-        if obj:
-            available = set()
-            for definition in obj.values():
-                if not isinstance(definition, dict):
-                    continue
-                inputs = definition.get("input") or {}
-                for section in ("required", "optional"):
-                    section_inputs = inputs.get(section) or {}
-                    if not isinstance(section_inputs, dict):
-                        continue
-                    for field, spec in section_inputs.items():
-                        if field in RESOURCE_INPUT_TARGETS and isinstance(spec, list) and spec and isinstance(spec[0], list):
-                            available.add(RESOURCE_INPUT_TARGETS[field])
-            return self._extract_resources(obj), available
-        return None
+        return node_resource_snapshot(obj) if obj else None
 
     async def _folder_resource_snapshot(self) -> tuple[dict, set[str]] | None:
         """仅读模型分类接口，无需加载全量节点定义。"""
@@ -1790,7 +1354,7 @@ class ComfyUIClient:
             cached = self._load_cache()
             previous = (cached or {}).get("resources", {})
             old_models = previous.get("unet_name") or []
-            unique_models = _model_names(old_models)
+            unique_models = model_names(old_models)
             has_model_aliases = len(old_models) != len(unique_models)
             fresh = (not force_refresh and not has_model_aliases and cached and self.cache_ttl > 0
                      and time.time() - cached.get("fetched_at", 0) < self.cache_ttl)
@@ -1812,14 +1376,13 @@ class ComfyUIClient:
                         snapshot = await self._folder_resource_snapshot()
                 if snapshot is not None:
                     resources, available = snapshot
-                    # A partial /object_info response cannot erase absent catalogs.
-                    # An explicitly present empty enum remains an authoritative removal.
+                    # 缺失的目录沿用缓存，明确返回空列表的目录应当清空。
                     for field in resources:
                         if field not in available and field in previous:
                             resources[field] = copy.deepcopy(previous[field])
                     resources["embeddings"] = previous.get("embeddings", [])
-                    resources["unet_name"] = _model_names(resources["unet_name"])
-                    resources["model_meta"] = _model_metadata(previous.get("model_meta", {}), resources["unet_name"])
+                    resources["unet_name"] = model_names(resources["unet_name"])
+                    resources["model_meta"] = model_metadata(previous.get("model_meta", {}), resources["unet_name"])
                     resources["lora_meta"] = {name: info for name, info in previous.get("lora_meta", {}).items()
                                               if name in resources.get("lora_name", [])}
                     same_loras = set(resources["lora_name"]) == set(previous.get("lora_name") or [])
@@ -1838,7 +1401,7 @@ class ComfyUIClient:
                     # 离线时也不返回重复候选，保留库中最先记录的拼写。
                     cached = copy.deepcopy(cached)
                     cached["resources"]["unet_name"] = unique_models
-                    cached["resources"]["model_meta"] = _model_metadata(previous.get("model_meta", {}), unique_models)
+                    cached["resources"]["model_meta"] = model_metadata(previous.get("model_meta", {}), unique_models)
                     self._save_cache(cached)
             resources = copy.deepcopy((cached or {}).get("resources", {
                 "unet_name": [], "lora_name": [], "clip_name": [], "vae_name": [], "lora_meta": {},
@@ -1870,7 +1433,7 @@ class ComfyUIClient:
             else:
                 metadata = {}
                 for name in names:
-                    raw = next((catalog[key] for key in self._lora_key_variants(name) if key in catalog), None)
+                    raw = next((catalog[key] for key in lora_key_variants(name) if key in catalog), None)
                     if raw:
                         metadata[name] = raw
             embeddings = await self.get_embeddings()
