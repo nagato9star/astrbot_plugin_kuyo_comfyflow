@@ -1909,7 +1909,11 @@ def test_webapi_original_output_and_interrupt_guard() -> None:
                     shared,
                 )
 
-                success = await api.generate_poll()
+                # 浏览器重叠轮询同一任务时，只下载和保存一次。
+                success, repeated = await asyncio.gather(api.generate_poll(), api.generate_poll())
+                assert success == repeated
+                assert "ok-pid" not in shared["web_pending_runs"]
+                assert len(store.list_history(10)) == 1
                 assert success["ok"] is True and success["done"] is True
                 assert success["data_url"].startswith("data:image/png;base64,")
                 assert client.download_calls == [

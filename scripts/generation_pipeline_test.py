@@ -10,6 +10,7 @@ import time
 import types
 from collections import OrderedDict
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 from aiohttp import web
@@ -578,6 +579,14 @@ async def trigger_and_snapshot(root):
             and client.submitted[-1]["2"]["inputs"]["text"]
             == "web prompt, known_trigger"
         )
+        assert api.runs.is_pending(result["prompt_id"])
+        async def missing_id(*args, **kwargs):
+            return None, None
+
+        with patch.object(client, "submit_prompt_detail", missing_id):
+            failed = await api.generate()
+            assert not failed["ok"] and "任务编号" in failed["error"]
+            assert None not in api.shared["web_pending_runs"]
     finally:
         webapi._body, webapi._json = original_body, original_json
     slots.pop("trigger_words")

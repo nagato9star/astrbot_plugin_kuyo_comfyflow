@@ -24,10 +24,10 @@ from comfyflow.resources.interrogate import (
     reverse_prompt,
 )
 from comfyflow.resources.prompt_db import PromptKnowledgeBase, clean_nai_syntax, init_schema
+from comfyflow.resources.prompt_context import _extract_candidate_keys
+from comfyflow.resources.prompt_guides import build_prompt_guide
 from comfyflow.resources.prompt_optimizer import (
     _clean_danbooru_positive,
-    _extract_candidate_keys,
-    _load_family_guide,
     optimize_prompt,
     resolve_optimizer_engine,
 )
@@ -126,26 +126,26 @@ def test_clean_nai_syntax_and_danbooru_cleaner():
 def test_guide_budget_and_engines():
     # 验证分段按需读取：常规单人请求体积精简（不撑爆上下文），特定意图精确按需加载对应小节且 0 截断
     for eng in ("anima", "moss", "sdxl_booru", "flux", "natural_en", "natural_zh"):
-        guide = _load_family_guide(eng, idea="银发少女在咖啡馆窗边喝咖啡")
+        guide = build_prompt_guide(eng, idea="银发少女在咖啡馆窗边喝咖啡")[0]
         assert guide, f"{eng} guide should not be empty"
         assert "truncated" not in guide, f"{eng} guide was truncated (len={len(guide)})"
         assert len(guide) <= 4000, f"{eng} simple request guide too large: {len(guide)}"
 
-    moss_solo = _load_family_guide("moss", idea="银发少女在咖啡馆喝咖啡")
+    moss_solo = build_prompt_guide("moss", idea="银发少女在咖啡馆喝咖啡")[0]
     assert "bbox_coord_space" not in moss_solo and "成年向" not in moss_solo
 
-    moss_layout = _load_family_guide("moss", idea='制作一张带有标题 "EXPLORE" 的夏日海滩宣传海报排版')
+    moss_layout = build_prompt_guide("moss", idea='制作一张带有标题 "EXPLORE" 的夏日海滩宣传海报排版')[0]
     assert "bbox_coord_space" in moss_layout and "图中文字" in moss_layout and "truncated" not in moss_layout
 
-    moss_multi = _load_family_guide("moss", idea="双人少女撑伞在雨夜街道并肩同行，前景雨滴")
+    moss_multi = build_prompt_guide("moss", idea="双人少女撑伞在雨夜街道并肩同行，前景雨滴")[0]
     assert "<|style_and_camera|>" in moss_multi and "truncated" not in moss_multi
 
-    moss_nsfw = _load_family_guide("moss", idea="成年向私房亲密场景")
+    moss_nsfw = build_prompt_guide("moss", idea="成年向私房亲密场景")[0]
     assert "成年向" in moss_nsfw and "truncated" not in moss_nsfw
 
-    anima_solo = _load_family_guide("anima", idea="下雪天在公交站等车的银发少女")
+    anima_solo = build_prompt_guide("anima", idea="下雪天在公交站等车的银发少女")[0]
     assert "示例对比" in anima_solo and "多人防串色" not in anima_solo
-    anima_multi = _load_family_guide("anima", idea="双人少女在雨中撑伞牵手互动")
+    anima_multi = build_prompt_guide("anima", idea="双人少女在雨中撑伞牵手互动")[0]
     assert "多人防串色" in anima_multi and "truncated" not in anima_multi
 
     assert resolve_optimizer_engine(model_family="illustrious") == "sdxl_booru"

@@ -4,7 +4,7 @@ import json
 
 from ..resources.catalog import canonical_family, page_number
 from ..storage.recipes import RecipeStore
-from .common import _as_bool
+from ..arguments import as_bool
 
 
 def lookup_recipes(store: RecipeStore | None, query: str, kwargs: dict) -> str:
@@ -21,7 +21,7 @@ def lookup_recipes(store: RecipeStore | None, query: str, kwargs: dict) -> str:
     default = store.default()
     default_id = default.get("id") if default else None
     lines = [f"【已保存配方】共 {len(rows)} 项"]
-    detailed = _as_bool(kwargs.get("detail"))
+    detailed = as_bool(kwargs.get("detail"))
     for row in rows[offset:offset + limit]:
         marker = "（默认）" if row["id"] == default_id else ""
         lines.append(f"{row['name']}{marker} [家族={row['family'] or '未指定'}]")

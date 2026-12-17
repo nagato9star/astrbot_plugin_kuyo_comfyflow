@@ -13,11 +13,12 @@ from pydantic import ConfigDict, Field
 from pydantic.dataclasses import dataclass
 
 from ..clients.vision import VisionInterrogateClient
-from ..resources.interrogate import format_reverse_prompt_result, reverse_prompt
+from ..resources.interrogate import format_reverse_prompt_result
 from ..resources.prompt_db import PromptKnowledgeBase
-from ..resources.prompt_optimizer import format_optimize_prompt_result, optimize_prompt
+from ..resources.prompt_optimizer import format_optimize_prompt_result
+from ..resources.prompt_service import PromptService
 from ..workflows.registry import ModelFamilyRegistry
-from .common import _as_bool, _resolve_source_images
+from .common import _resolve_source_images
 
 MAX_SOURCE_BYTES = 25 * 1024 * 1024
 
@@ -120,58 +121,31 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
     character_lookup: Any = None
     recipe_store: Any = None
 
+    prompt_service: PromptService | None = None
+
+    def __post_init__(self) -> None:
+        # 独立构造工具时仍支持通过原有字段传入依赖。
+        if self.prompt_service is None:
+            self.prompt_service = PromptService(
+                vision=self.vision, optimizer=self.optimizer_client, kb=self.prompt_kb,
+                use_rag=self.use_rag, auto_sync_db=self.auto_sync_db,
+                system_prompt=self.optimizer_system_prompt, families=self.families,
+                builder=self.builder, profiles=self.profiles, comfy_client=self.comfy_client,
+                character_lookup=self.character_lookup, recipe_store=self.recipe_store,
+            )
+
     def refresh_schema(self) -> None:
         family_prop = self.parameters["properties"]["model_family"]
-        names = self.families.names() if self.families is not None else []
+        families = self.prompt_service.families
+        names = families.names() if families is not None else []
         if names:
             family_prop["enum"] = names
         else:
             family_prop.pop("enum", None)
 
     async def _call_optimize(self, kwargs: dict[str, Any]) -> str:
-        idea = str(kwargs.get("idea") or kwargs.get("prompt") or "").strip()
-        if not idea:
-            return "优化失败：mode=optimize 时必须填写 idea（要优化的画面想法或草稿）。"
-        style = str(kwargs.get("style") or "auto").strip().lower()
-        if style not in {"auto", "danbooru", "natural"}:
-            return "优化失败：style 仅支持 auto、danbooru 或 natural。"
-        language = str(kwargs.get("language") or "auto").strip().lower()
-        if language not in {"auto", "en", "zh"}:
-            language = "auto"
-        model_family = str(kwargs.get("model_family") or "").strip()
-        trigger_words = str(kwargs.get("trigger_words") or "").strip()
-        artist_hint = str(kwargs.get("artist_hint") or "").strip()
-        aspect_hint = str(kwargs.get("aspect_hint") or "").strip()
-        focus = str(kwargs.get("focus") or "").strip()
-        use_rag = _as_bool(kwargs.get("use_rag", self.use_rag), default=self.use_rag)
-
-        client = self.optimizer_client if (self.optimizer_client and self.optimizer_client.is_configured()) else self.vision
         try:
-            result = await optimize_prompt(
-                idea=idea,
-                model_family=model_family,
-                style=style,
-                language=language,
-                trigger_words=trigger_words,
-                artist_hint=artist_hint,
-                aspect_hint=aspect_hint,
-                focus=focus,
-                loras=kwargs.get("loras"),
-                recipe=str(kwargs.get("recipe") or "").strip(),
-                recipe_store=self.recipe_store,
-                use_rag=use_rag,
-                auto_sync_kb=self.auto_sync_db,
-                families=self.families,
-                builder=self.builder,
-                profiles=self.profiles,
-                comfy_client=self.comfy_client,
-                character_lookup=self.character_lookup,
-                client=client,
-                kb=self.prompt_kb,
-                system_prompt_override=self.optimizer_system_prompt,
-            )
-        except ValueError as exc:
-            return f"优化失败：{exc}"
+            result = await self.prompt_service.optimize(kwargs)
         except Exception as exc:
             return f"优化失败：{exc}"
         return format_optimize_prompt_result(result)
@@ -203,30 +177,8 @@ class ComfyuiReversePromptTool(FunctionTool[AstrAgentContext]):
         except OSError as exc:
             return f"反推失败：读取来源图片失败（{exc}）。"
 
-        style = str(kwargs.get("style") or "auto").strip().lower()
-        if mode == "critique":
-            style = "critique"
-            read_metadata = False
-        else:
-            if style not in {"auto", "danbooru", "natural", "critique"}:
-                return "反推失败：style 仅支持 auto、danbooru、natural 或 critique。"
-            read_metadata = _as_bool(kwargs.get("read_metadata", True), default=True)
-        model_family = str(kwargs.get("model_family") or "").strip()
-        focus = str(kwargs.get("focus") or "").strip()
-
         try:
-            result = await reverse_prompt(
-                image_path=source_path,
-                image_bytes=image_bytes,
-                style=style,
-                model_family=model_family,
-                focus=focus,
-                read_metadata=read_metadata,
-                families=self.families,
-                vision=self.vision,
-            )
-        except ValueError as exc:
-            return f"反推失败：{exc}"
+            result = await self.prompt_service.reverse(kwargs, source_path, image_bytes)
         except Exception as exc:
             return f"反推失败：{exc}"
 

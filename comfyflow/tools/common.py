@@ -28,22 +28,6 @@ _ASYNC_GENERATION_HINT = (
 )
 
 
-def _as_bool(value: Any, default: bool = False) -> bool:
-    """Parse tool booleans safely when a provider sends JSON values as text."""
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return default
-    if isinstance(value, (int, float)):
-        return bool(value)
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "on", "y"}:
-        return True
-    if text in {"0", "false", "no", "off", "n", ""}:
-        return False
-    return default
-
-
 def _number(value: Any, label: str, *, integer: bool = False,
             minimum: float | None = None, maximum: float | None = None) -> int | float:
     """Validate a generation number and return a plain finite int/float."""

@@ -12,7 +12,7 @@ from pydantic import ConfigDict
 from pydantic import Field
 from pydantic.dataclasses import dataclass
 from ..clients.comfyui import ComfyUIClient
-from .common import _as_bool
+from ..arguments import as_bool
 
 
 @dataclass(config=ConfigDict(arbitrary_types_allowed=True))
@@ -40,7 +40,7 @@ class ComfyuiSystemStatsTool(FunctionTool[AstrAgentContext]):
             return "?"
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        include_queue = _as_bool(kwargs.get("include_queue", True), default=True)
+        include_queue = as_bool(kwargs.get("include_queue", True), default=True)
         if include_queue:
             stats, queue = await asyncio.gather(
                 self.client.get_system_stats(),
@@ -105,7 +105,7 @@ class ComfyuiFreeMemoryTool(FunctionTool[AstrAgentContext]):
     client: ComfyUIClient | None = None
 
     async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        unload = _as_bool(kwargs.get("unload_models", True), default=True)
+        unload = as_bool(kwargs.get("unload_models", True), default=True)
         ok = await self.client.free_memory(unload_models=unload, free_cache=True)
         return "已请求释放显存（卸载模型+清缓存）。" if ok else "释放失败：无法连接 ComfyUI。"
 
