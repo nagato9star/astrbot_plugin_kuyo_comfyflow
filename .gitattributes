@@ -7,3 +7,6 @@ skills/kuyo-comfyflow-generation/references/moss/chapters/*.md text eol=lf white
 skills/kuyo-comfyflow-generation/references/anima/manifest.json text eol=lf
 skills/kuyo-comfyflow-generation/references/moss/manifest.json text eol=lf
 skills/kuyo-comfyflow-generation/references/moss/LICENSE text eol=lf whitespace=-blank-at-eof
+
+skills/kuyo-comfyflow-generation/references/prompt-craft/** text eol=lf
+skills/kuyo-comfyflow-generation/references/prompt-craft/references/decoupling.md whitespace=-blank-at-eol

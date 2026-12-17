@@ -1,6 +1,6 @@
 ---
 name: kuyo-comfyflow-generation
-description: Use when the user asks to generate or edit images with this Kuyo ComfyFlow plugin, choose an image model family or LoRA, reuse a saved recipe, or interpret the plugin's image-generation tools.
+description: Use when the user asks to generate or edit images with this Kuyo ComfyFlow plugin, write or refine visual prompts, diagnose composition or lighting, choose an image model family or LoRA, reuse a saved recipe, or interpret the plugin's image-generation tools.
 ---
 
 # Kuyo ComfyFlow image generation
@@ -18,13 +18,9 @@ Most users speak in short, casual lines (e.g., "画个下雪天等车的少女",
    - Keep all user-specified characters, outfits, counts, poses, relationships, text, moods, explicit SFW/NSFW intent, and exclusions untouched.
    - **Respect the user's artist base**: do NOT overwrite a workflow/recipe's built-in anime artist style with random unrequested `@artist` tags. Only change `artist` when the user asks for a specific artist or style switch (or curate from the user's own installed style LoRAs / saved recipes).
    - **Keep aesthetic restraint**: high taste means fitting the request—do not force heavy cinematic lens flare or dramatic shadows onto clean character sheets, chibi icons, or minimal portraits when simplicity fits better.
-3. **Design the full shot when writing directly (six visual dimensions)**:
-   - **Camera & framing**: Break out of centered `upper body, looking at viewer` unless a portrait calls for it (`cowboy shot`, `full body`, `wide shot`, `from below`, `from above`, `over-the-shoulder`, `dutch angle`, `foreshortening`).
-   - **Gaze & micro-action**: Give hands, posture, hair, and fabric natural movement (`wind-blown hair`, `leaning against railing`, `looking over shoulder`, `head tilted`, `half-lidded eyes`).
-   - **Lighting & color harmony**: Use clean, directional anime lighting and a coherent 2–3 tone palette (backlighting, sunset rim light, soft window light, cool night glow vs warm highlights) rather than flat lighting or photorealistic skin-pore clichés.
-   - **Spatial depth & props**: Layer foreground, midground subject, and background depth (`shallow depth of field`, `bokeh`, 1–3 fitting props). Avoid `simple background` / `white background` unless requested.
-   - **Materiality & atmosphere**: Describe fabric folds, translucent stockings (`sheer`, `skindentation`), hair sheen, drifting petals/snow/rain.
-   - **Aspect ratio**: Match `size` / `aspect_ratio` to the composition (portrait for standing/full-body figures; landscape for wide scenes or multi-character framing) when the user did not specify dimensions.
+3. **Use [Prompt Craft](references/prompt-craft/index.md) for direct writing and review**. Start with the [short field guide](references/prompt-craft/guide.md). Pick the decisive instant, value hierarchy, light direction, camera and scale, color accents, visible material response and final focal point. For a simple request, express only the choices that matter. Translate into the selected family's syntax below.
+   - Read topics relative to `references/prompt-craft/references/`: `entry.md` for a draft, `multi-character.md` for ownership and contact, `action-and-motion.md` for poses, `medium-and-optics.md` for reflections, `graphic-design.md` for type, `storyboard-and-continuity.md` for panels. Use `reverse-engineer.md` for reference analysis and `symptoms.md` for corrections.
+   - Before submitting, check count, hand contacts, framing, light consistency, exact lettering and triggers. Match aspect ratio to the shot when unspecified. Treat upstream examples as optional visual advice. User constraints, plugin tools, workflow slots and local family rules take priority. Use native Layout only on supported routes. Upstream scripts, corpus downloads and external services are outside this skill.
 4. **Visual review & iteration**: When the user says a generated image looks off (wrong lighting, anatomy glitch, style drift) and asks to fix it, call `comfyui_reverse_prompt(mode="critique", focus="检查构图、光影、画风与画面瑕疵")` on the last generated image first, then decide whether to refine via `comfyui_edit` or redraw with an adjusted prompt.
 5. **Avoid recipe inertia & keep latency low**: `comfyui_recipe_draw` is great when a saved setup genuinely fits the user's anime vibe; switch to `comfyui_draw` when a different model family, character LoRA, or ratio is needed. When multiple lookups are needed (e.g., character appearance + compatible LoRA), **issue them in parallel in the same turn**. For already-detailed user requests or simple quick tweaks, you can write the prompt directly and call `comfyui_draw` without an extra optimizer roundtrip.
 
