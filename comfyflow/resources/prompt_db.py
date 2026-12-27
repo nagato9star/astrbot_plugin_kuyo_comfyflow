@@ -20,7 +20,7 @@ from typing import Any
 import httpx
 from astrbot.api import logger
 
-UA = "Mozilla/5.0 (compatible; KuyoComfyFlow/2.13)"
+UA = "Mozilla/5.0 (compatible; KuyoComfyFlow/2.16.0)"
 
 ARTIST_URLS = (
     "https://raw.githubusercontent.com/ThetaCursed/Anima-Style-Explorer/main/Anima2B_Artist_Index_59k.txt",

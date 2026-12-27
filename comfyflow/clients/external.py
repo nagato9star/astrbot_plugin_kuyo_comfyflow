@@ -13,13 +13,15 @@ import re
 from collections import Counter
 from typing import Any
 
+from urllib.parse import quote
+
 import httpx
 
 from astrbot.api import logger
 
 from ..resources.identity import exact_reference, reference_name_key
 
-USER_AGENT = "AstrBot-KuyoComfyFlow/2.7 (+astrbot_plugin_kuyo_comfyflow)"
+USER_AGENT = "AstrBot-KuyoComfyFlow/2.16.0 (+astrbot_plugin_kuyo_comfyflow)"
 
 # 聚合 tag 时排除的通用质量/评分词
 SKIP_TAGS = {
@@ -496,3 +498,25 @@ class CivitaiClient:
     async def get_model_version(self, version_id: int | str) -> dict | None:
         """按 id 取单个模型版本：baseModel、trainedWords、示例图与文件信息。"""
         return await self._get_one(f"/api/v1/model-versions/{version_id}")
+
+    async def get_civitai_version_by_hash(self, model_hash: str) -> dict | None:
+        """按 safetensors SHA256/AutoV2 哈希精确查询模型版本（100% 精确匹配，404 静默返回 None）。"""
+        clean = str(model_hash or "").strip()
+        if not clean:
+            return None
+        path = f"/api/v1/model-versions/by-hash/{quote(clean, safe='')}"
+        try:
+            resp = await self.client.get(path)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except ValueError as e:
+            logger.warning(f"[ComfyUIDirect] civitai by-hash 响应非 JSON: {e}")
+            return None
+        except httpx.HTTPError as e:
+            debug_fn = getattr(logger, "debug", None)
+            if callable(debug_fn):
+                debug_fn(f"[ComfyUIDirect] civitai by-hash 查询失败 {path}: {e}")
+            return None

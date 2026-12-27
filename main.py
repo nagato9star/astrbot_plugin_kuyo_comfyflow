@@ -41,20 +41,14 @@ from .comfyflow.generation.notices import COMPLETION_GUIDANCE  # noqa: E402
 from .comfyflow.generation.queue import GenerationQueue  # noqa: E402
 from .comfyflow.generation.receipts import clean_task_result  # noqa: E402
 from .comfyflow.clients.external import CivitaiClient, DanbooruClient, GelbooruClient  # noqa: E402
-from .comfyflow.tools import (  # noqa: E402
-    ComfyuiCivitaiSearchTool,
-    ComfyuiFreeMemoryTool,
-    ComfyuiJobTool,
-    ComfyuiRecipeTool,
-    ComfyuiRecipeDrawTool,
-    ComfyuiReversePromptTool,
-    ComfyuiSystemStatsTool,
-    ComfyuiUploadFileTool,
-    ComfyuiValidateWorkflowTool,
-    ComfyuiDrawTool,
-    ComfyuiEditTool,
-    ComfyuiLookupTool,
-)
+from .comfyflow.tools.assets import ComfyuiAssetsTool  # noqa: E402
+from .comfyflow.tools.draw import ComfyuiDrawTool  # noqa: E402
+from .comfyflow.tools.edit import ComfyuiEditTool  # noqa: E402
+from .comfyflow.tools.interrogate import ComfyuiPromptTool  # noqa: E402
+from .comfyflow.tools.jobs import ComfyuiJobTool  # noqa: E402
+from .comfyflow.tools.recipes import ComfyuiRecipeTool  # noqa: E402
+from .comfyflow.tools.server import ComfyuiServerTool  # noqa: E402
+from .comfyflow.tools.tags import ComfyuiTagsTool  # noqa: E402
 from .comfyflow.workflows.builder import WorkflowBuilder  # noqa: E402
 from .comfyflow.workflows.registry import EditWorkflowRegistry, ModelFamilyRegistry, WorkflowProfileStore  # noqa: E402
 from .comfyflow.workflows.slots import detect_slots, merge_slots  # noqa: E402
@@ -69,14 +63,6 @@ DEFAULT_PORT = 8188
 DEFAULT_TIMEOUT = 300
 DEFAULT_CACHE_TTL = 600
 DEFAULT_WORKFLOW = "anima-v3"
-
-# 这些工具会读取本地图片、卸载模型或清理执行缓存，
-# 默认不交给模型；需要时由管理员显式打开配置。
-LLM_UNSAFE_TOOLS = {
-    "comfyui_upload_file",
-    "comfyui_free_memory",
-    "comfyui_validate_workflow",
-}
 
 
 def _as_bool(value: Any, default: bool = False) -> bool:
@@ -128,7 +114,7 @@ def parse_default_lora(raw: Any) -> str:
     "astrbot_plugin_kuyo_comfyflow",
     "长门九曜",
     "局域网直连ComfyUI API，按模型家族路由工作流并支持快捷配方",
-    "2.13.1",
+    "2.16.0",
 )
 class ComfyUIDirectPlugin(Star):
     """通过局域网直连ComfyUI API生成图片和查询模型。"""
@@ -301,10 +287,14 @@ class ComfyUIDirectPlugin(Star):
             client=self._client,
             builder=self._builder,
             store=self._store,
+            recipe_store=self._store,
             output_dir=self._output_dir,
             shared=shared,
             families=self._families,
+            workflow_registry=self._families,
             profiles=self._profiles,
+            queue=self._generation_queue,
+            config=cfg,
             auto_trigger_words=bool(cfg.get("auto_lora_trigger_words", False)),
         )
         self._draw_tool.refresh_schema()
@@ -312,21 +302,20 @@ class ComfyUIDirectPlugin(Star):
             client=self._client,
             builder=self._builder,
             store=self._store,
+            recipe_store=self._store,
             output_dir=self._output_dir,
             shared=shared,
             families=self._families,
+            workflow_registry=self._families,
             edit_workflows=self._edit_workflows,
             profiles=self._profiles,
+            queue=self._generation_queue,
+            config=cfg,
         )
         self._edit_tool.refresh_schema()
         if not self._edit_workflows.names():
             self._edit_tool.active = False
-        self._recipe_draw_tool = ComfyuiRecipeDrawTool(
-            draw_tool=self._draw_tool,
-            store=self._store,
-            families=self._families,
-        )
-        self._recipe_draw_tool.refresh_schema()
+
         prompt_service = PromptService(
             vision=self._vision,
             optimizer=self._optimizer_client,
@@ -341,52 +330,71 @@ class ComfyUIDirectPlugin(Star):
             character_lookup=self._character_lookup,
             recipe_store=self._store,
         )
-        self._reverse_prompt_tool = ComfyuiReversePromptTool(
-            prompt_service=prompt_service, output_dir=self._output_dir, shared=shared,
+        self._prompt_tool = ComfyuiPromptTool(
+            prompt_service=prompt_service,
+            output_dir=self._output_dir,
+            shared=shared,
         )
-        self._reverse_prompt_tool.refresh_schema()
-        self._draw_tool.on_schema_change = self._recipe_draw_tool.refresh_schema
-        self._generation_queue.on_schema_change = self._recipe_draw_tool.refresh_schema
-        self._lookup_tool = ComfyuiLookupTool(
-            danbooru=self._danbooru,
-            gelbooru=self._gelbooru,
-            animadex=self._animadex,
+        self._prompt_tool.refresh_schema()
+        # Keep backward-compatible attribute alias for internal callers/tests.
+        self._reverse_prompt_tool = self._prompt_tool
+
+        self._assets_tool = ComfyuiAssetsTool(
             client=self._client,
-            character_lookup=self._character_lookup,
-            store=self._store,
+            config=cfg,
+            workflow_builder=self._builder,
+            workflow_registry=self._families,
+            profiles=self._profiles,
+        )
+        self._tags_tool = ComfyuiTagsTool(
+            external_client={
+                "civitai": self._civitai,
+                "danbooru": self._danbooru,
+                "gelbooru": self._gelbooru,
+            },
+            config=cfg,
+            character_service=self._character_lookup,
+            animadex_client=self._animadex,
             prompt_kb=self._prompt_kb,
         )
-
         self._recipe_tool = ComfyuiRecipeTool(
-            store=self._store,
+            recipe_store=self._store,
+            config=cfg,
             allow_delete=allow_llm_unsafe_tools,
-            builder=self._builder,
-            default_workflow=self._builder.default_workflow,
             families=self._families,
-            on_schema_change=self._recipe_draw_tool.refresh_schema,
         )
-        self._recipe_tool.refresh_schema()
+        if hasattr(self._recipe_tool, "refresh_schema"):
+            self._recipe_tool.refresh_schema()
+        self._job_tool = ComfyuiJobTool(
+            client=self._client,
+            config=cfg,
+            queue=self._generation_queue,
+            image_cache=self._output_dir,
+            shared=shared,
+            output_dir=self._output_dir,
+        )
+        self._server_tool = ComfyuiServerTool(
+            client=self._client,
+            config=cfg,
+            allow_unsafe=allow_llm_unsafe_tools,
+            output_dir=self._output_dir,
+        )
 
+        # Clean 8-tool surface (static schemas; recipes never mutate tool enums).
         tools = [
             self._draw_tool,
             self._edit_tool,
-            self._reverse_prompt_tool,
-            self._recipe_draw_tool,
-            self._lookup_tool,
-            ComfyuiCivitaiSearchTool(client=self._civitai),
-            ComfyuiJobTool(client=self._client, shared=shared, output_dir=self._output_dir),
-            ComfyuiSystemStatsTool(client=self._client),
-            ComfyuiFreeMemoryTool(client=self._client),
-            ComfyuiValidateWorkflowTool(client=self._client),
-            ComfyuiUploadFileTool(client=self._client),
+            self._prompt_tool,
+            self._assets_tool,
+            self._tags_tool,
             self._recipe_tool,
+            self._job_tool,
+            self._server_tool,
         ]
-        for t in tools:
-            if t.name in LLM_UNSAFE_TOOLS and not allow_llm_unsafe_tools:
-                t.active = False
-        self.context.add_llm_tools(*tools)
+        # AstrBot 4.30+: set handler_module_path BEFORE registering tools.
         for t in tools:
             t.handler_module_path = self.__class__.__module__
+        self.context.add_llm_tools(*tools)
 
         try:
             from .comfyflow.studio.api import register_web_apis
@@ -399,7 +407,7 @@ class ComfyUIDirectPlugin(Star):
                 self._output_dir,
                 shared,
                 self._draw_tool,
-                self._recipe_draw_tool,
+                None,
                 self._edit_tool,
                 self._families,
                 self._profiles,
@@ -408,15 +416,22 @@ class ComfyUIDirectPlugin(Star):
                 auto_trigger_words=bool(cfg.get("auto_lora_trigger_words", False)),
                 edit_workflows=self._edit_workflows,
                 prompt_service=prompt_service,
-                reverse_prompt_tool=self._reverse_prompt_tool,
+                reverse_prompt_tool=self._prompt_tool,
                 recipe_tool=self._recipe_tool,
             )
         except Exception as e:
             logger.error(f"[ComfyUIDirect] WebUI 接口注册失败: {e}")
 
+        self._capability_task: asyncio.Task | None = None
         try:
             self._client.start_events()
             self._client.start_warmup()
+            if hasattr(self._client, "probe_capabilities"):
+                try:
+                    asyncio.get_running_loop()
+                    self._capability_task = asyncio.create_task(self._client.probe_capabilities())
+                except RuntimeError:
+                    pass
             if self._optimize_use_rag and not self._prompt_kb.exists():
                 self._prompt_kb.start_background_sync()
         except Exception as e:
@@ -518,6 +533,12 @@ class ComfyUIDirectPlugin(Star):
 
     async def initialize(self) -> None:
         await self._generation_queue.start()
+        if (
+            self._capability_task is None
+            and hasattr(self._client, "probe_capabilities")
+            and not getattr(self._client, "_closed", False)
+        ):
+            self._capability_task = asyncio.create_task(self._client.probe_capabilities())
         if self._cache_auto_clean and self._cache_task is None:
             self._cache_task = asyncio.create_task(self._cache_cleanup_loop())
 
@@ -639,10 +660,11 @@ class ComfyUIDirectPlugin(Star):
     async def terminate(self) -> None:
         """插件重载/卸载时关闭异步连接。"""
         await self._generation_queue.close()
-        if self._cache_task is not None:
-            self._cache_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._cache_task
+        for task in (self._cache_task, getattr(self, "_capability_task", None)):
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
         await self._client.close()
         await self._character_lookup.close()
         await self._danbooru.close()

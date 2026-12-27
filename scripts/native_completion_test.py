@@ -17,6 +17,15 @@ sys.path.insert(0, str(PLUGIN))
 
 async def run(root):
     import astrbot.api  # noqa: F401
+    from comfyflow.generation.agent import native_api
+
+    if native_api() is None:
+        print(
+            "SKIP: astrbot.core.astr_main_agent not present in AstrBot 4.30+ "
+            "(native wakeup covered by astrbot_430_wakeup_sdk_test.py)"
+        )
+        return
+
     from astrbot.api.event import AstrMessageEvent, MessageChain
     from astrbot.api.message_components import Image, Plain
     from astrbot.api.provider import LLMResponse

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import importlib.util
+import json
 import os
 import ssl
 import sys
@@ -437,20 +438,20 @@ async def run(root):
             migrated = plugin._store.default()
             assert migrated["family"] == "demo" and migrated["defaults"]["steps"] == 12
             names = {tool.name for tool in context.tools}
-            assert len(names) == 13
-            lookup = next(tool for tool in context.tools if tool.name == "comfyui_lookup")
-            assert lookup.store is plugin._store
-            assert "recipe" in lookup.parameters["properties"]["type"]["enum"]
-            assert "已保存配方" in await lookup.call(None, type="recipe")
+            assert names == {
+                "comfyui_draw", "comfyui_edit", "comfyui_prompt",
+                "comfyui_assets", "comfyui_tags", "comfyui_recipe",
+                "comfyui_job", "comfyui_server",
+            }, names
+            recipe_tool = next(tool for tool in context.tools if tool.name == "comfyui_recipe")
+            recipe_list = json.loads(await recipe_tool.call(None, action="list"))
+            assert recipe_list["ok"] is True and recipe_list["total"] >= 1
             assert not names & {
                 "comfyui_run_workflow", "comfyui_generate", "comfyui_interrupt",
                 "comfyui_queue", "comfyui_fetch_outputs", "comfyui_list_models",
                 "comfyui_models_search", "comfyui_booru", "comfyui_animadex",
+                "comfyui_recipe_draw", "comfyui_lookup", "comfyui_validate_workflow",
             }
-            assert {
-                "comfyui_draw", "comfyui_recipe_draw", "comfyui_lookup",
-                "comfyui_job", "comfyui_validate_workflow",
-            } <= names
             assert (
                 plugin._draw_tool.shared["generation_queue"] is plugin._generation_queue
             )
@@ -460,6 +461,7 @@ async def run(root):
             assert job_tool.active and "task_id" in job_tool.parameters["properties"]
             assert "include_ids" not in job_tool.parameters["properties"]
             assert "fetch" in job_tool.parameters["properties"]["action"]["enum"]
+            assert "wait" not in job_tool.parameters["properties"]["action"]["enum"]
             save_image = reloaded["image_cache"].save_image
 
             pending = save_image(
@@ -470,8 +472,10 @@ async def run(root):
             )
             stale = save_image(plugin._output_dir, "stale.png", b"unreferenced output")
             old = time.time() - 10 * 86400
-            for path in (pending, latest, stale):
+            recent_active = time.time() - 2 * 86400
+            for path in (pending, stale):
                 os.utime(path, (old, old))
+            os.utime(latest, (recent_active, recent_active))
             plugin._generation_queue.jobs["pinned-test"] = {
                 "delivery_state": "pending",
                 "paths": [str(pending)],

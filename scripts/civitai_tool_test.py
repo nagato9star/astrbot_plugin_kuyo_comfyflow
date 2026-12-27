@@ -102,7 +102,7 @@ class StubClient(ComfyUIClient):
     async def get_model_metadata(self, name, folders=None):
         return {"modelspec.title": "Style LoRA", "modelspec.author": "tester"}
 
-    async def list_history(self, max_items=12):
+    async def list_history(self, max_items=12, **kwargs):
         return [{"prompt_id": "pid-aaa", "number": 42, "status": "success",
                  "has_workflow": True, "images": ["out1.png", "out2.png"]},
                 {"prompt_id": "pid-bbb", "number": 41, "status": "success",
@@ -199,12 +199,14 @@ async def main() -> None:
     out = await lookup.call(None, type="model_info", query="missing-file")
     check("model_info 无匹配提示", "未找到唯一匹配" in out)
 
-    # job history：后端最近记录含图片数与 prompt_id
+    # job history：后端最近记录含图片数与 prompt_id（v2.16 紧凑 JSON 信封）
     job = ComfyuiJobTool(client=client)
-    out = await job._call(None, action="history")
-    check("history 列表", "#42 success" in out and "pid-aaa" in out)
-    check("history 输出计数", "输出 2 张" in out)
-    check("history fetch 提示", "action=fetch" in out)
+    out = await job.call(None, action="history")
+    parsed_hist = json.loads(out)
+    items = parsed_hist.get("items") or []
+    check("history 列表", parsed_hist.get("ok") is True and len(items) == 2 and items[0].get("prompt_id") == "pid-aaa" and items[0].get("number") == 42)
+    check("history 输出计数", items and len(items[0].get("images") or []) == 2)
+    check("history fetch 提示", "fetch" in str(parsed_hist.get("hint") or ""))
 
     print()
     if FAIL:

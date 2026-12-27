@@ -1,43 +1,46 @@
 ---
 name: kuyo-comfyflow-generation
-description: Use when the user asks to generate or edit images with this Kuyo ComfyFlow plugin, write or refine visual prompts, diagnose composition or lighting, choose an image model family or LoRA, reuse a saved recipe, or interpret the plugin's image-generation tools.
+description: Use when the user asks to generate or edit images with this Kuyo ComfyFlow plugin, write or refine visual prompts, diagnose composition or lighting, choose an image model family or LoRA, reuse a saved recipe, inspect ComfyUI nodes/workflows/VRAM, or interpret the plugin's image-generation tools.
 ---
 
-# Kuyo ComfyFlow image generation
+# Kuyo ComfyFlow Image Generation (v2.16 — 8-Tool Surface)
 
-Use the plugin tools to generate or edit images. The available family, recipe, and edit route names in the live tool schemas are authoritative.
+Use the plugin's 8 clean tools to generate, edit, inspect, and iterate on images. Live `model_family` and `edit_workflow` enums in tool schemas are authoritative.
 
-## Act as an art director & use the Prompt Optimizer sub-agent
+## Act as an Art Director & Use the Prompt Sub-Agent
 
 Most users speak in short, casual lines (e.g., "画个下雪天等车的少女", "来张好看的夜店小刻", "给我一张涩一点的兔女郎"). **Never pass a bare 3–5 word prompt or empty quality buzzword soup** (`beautiful face, detailed eyes, best quality, very aesthetic, highly detailed, sharp focus, soft lighting, elegant, masterpiece`) straight to ComfyUI:
 
 1. **Delegate prompt expansion when helpful, then review before drawing**:
-   - Call `comfyui_reverse_prompt(mode="optimize", idea=<user idea + verified character appearance>, model_family=<target family>, trigger_words=<active LoRA triggers>)` to let the dedicated prompt sub-agent (backed by the local anime RAG lexicon and family syntax rules) craft a structured, high-aesthetic prompt.
-   - **Always review the returned prompt** before calling `comfyui_draw` / `comfyui_recipe_draw`: verify it faithfully preserves user locks, character traits, LoRA triggers, and the user's preferred 2D anime aesthetic—tweak anything that drifted, then submit.
+   - Call `comfyui_prompt(mode="optimize", idea=<user idea + verified character appearance>, model_family=<target family>, trigger_words=<active LoRA triggers>)` to let the prompt sub-agent (backed by the local anime RAG lexicon and family syntax rules) craft a structured, high-aesthetic prompt.
+   - **Always review the returned prompt** before calling `comfyui_draw`: verify it faithfully preserves user locks, character traits, LoRA triggers, and the user's preferred 2D anime aesthetic—tweak anything that drifted, then submit.
 2. **Preserve user locks & anime taste strictly**:
    - Keep all user-specified characters, outfits, counts, poses, relationships, text, moods, explicit SFW/NSFW intent, and exclusions untouched.
-   - **Respect the user's artist base**: do NOT overwrite a workflow/recipe's built-in anime artist style with random unrequested `@artist` tags. Only change `artist` when the user asks for a specific artist or style switch (or curate from the user's own installed style LoRAs / saved recipes).
+   - **Respect the user's artist base**: do NOT overwrite a workflow/recipe's built-in anime artist style with random unrequested `@artist` tags. Only change `artist` when the user asks for a specific artist or style switch (or curate from the user's installed style LoRAs / saved recipes).
    - **Keep aesthetic restraint**: high taste means fitting the request—do not force heavy cinematic lens flare or dramatic shadows onto clean character sheets, chibi icons, or minimal portraits when simplicity fits better.
 3. **Use [Prompt Craft](references/prompt-craft/index.md) for direct writing and review**. Start with the [short field guide](references/prompt-craft/guide.md). Pick the decisive instant, value hierarchy, light direction, camera and scale, color accents, visible material response and final focal point. For a simple request, express only the choices that matter. Translate into the selected family's syntax below.
    - Read topics relative to `references/prompt-craft/references/`: `entry.md` for a draft, `multi-character.md` for ownership and contact, `action-and-motion.md` for poses, `medium-and-optics.md` for reflections, `graphic-design.md` for type, `storyboard-and-continuity.md` for panels. Use `reverse-engineer.md` for reference analysis and `symptoms.md` for corrections.
-   - Before submitting, check count, hand contacts, framing, light consistency, exact lettering and triggers. Match aspect ratio to the shot when unspecified. Treat upstream examples as optional visual advice. User constraints, plugin tools, workflow slots and local family rules take priority. Use native Layout only on supported routes. Upstream scripts, corpus downloads and external services are outside this skill.
-4. **Visual review & iteration**: When the user says a generated image looks off (wrong lighting, anatomy glitch, style drift) and asks to fix it, call `comfyui_reverse_prompt(mode="critique", focus="检查构图、光影、画风与画面瑕疵")` on the last generated image first, then decide whether to refine via `comfyui_edit` or redraw with an adjusted prompt.
-5. **Avoid recipe inertia & keep latency low**: `comfyui_recipe_draw` is great when a saved setup genuinely fits the user's anime vibe; switch to `comfyui_draw` when a different model family, character LoRA, or ratio is needed. When multiple lookups are needed (e.g., character appearance + compatible LoRA), **issue them in parallel in the same turn**. For already-detailed user requests or simple quick tweaks, you can write the prompt directly and call `comfyui_draw` without an extra optimizer roundtrip.
+   - Before submitting, check count, hand contacts, framing, light consistency, exact lettering and triggers. Match aspect ratio to the shot when unspecified. Treat upstream examples as optional visual advice. User constraints, plugin tools, workflow slots and local family rules take priority. Use native Layout only on supported routes.
+4. **Visual review & iteration**:
+   - When the user says a generated image looks off (wrong lighting, anatomy glitch, style drift) and asks to fix it, call `comfyui_prompt(mode="critique", focus="检查构图、光影、画风与画面瑕疵")` on the last generated image (or `comfyui_job(action="preview")` if using a vision-capable model to inspect a WebP thumbnail directly—never re-send preview images to the user), then decide whether to refine via `comfyui_edit` or redraw with `comfyui_draw`.
+5. **Parallelize lookups & keep latency low**:
+   - When multiple independent lookups are needed (e.g., character appearance via `comfyui_tags` + compatible LoRAs via `comfyui_assets`), **issue them in parallel in the same turn**.
+   - For already-detailed user requests or simple quick tweaks, write the prompt directly and call `comfyui_draw` without an extra optimizer roundtrip.
 
-## Choose the tool
+## Choose the Right Tool (8-Tool Surface)
 
-- For a new image with full creative control (choosing `model_family`, LoRA mixes, artist tags, or aspect ratio), use `comfyui_draw` with `model_family` and a rich, well-structured `prompt`. Follow the selected family's `prompt_style` and omit sampler/CFG overrides unless the task specifically requires them.
-- For a saved setup that fits the request, use `comfyui_recipe_draw` with a richly crafted `prompt` (recipes only lock model/LoRA/sampler settings—visual quality still depends on your `prompt`). Use `comfyui_lookup(type="recipe", query=...)` to inspect available recipes; use `model_family`, `limit`, `offset`, and `detail=true` when needed. Omit `recipe` only when the configured default actually fits.
-- When the user asks to save a setup, call `comfyui_draw` with `save_as` for the parameters just used, or `comfyui_recipe(action="save", name=..., model_family=...)` with a short purpose `description`.
-- For changes to an existing image, use `comfyui_edit` with the appropriate `edit_workflow`. Prefer current or quoted message images (`image_index` / `image_indices`), or `image_path` / `image_paths` only for paths returned by this plugin or readable AstrBot temporary images. Describe lighting integration, texture consistency, and what must remain unchanged.
-- Use `comfyui_reverse_prompt` for both **prompt optimization** (`mode="optimize"`, `idea=...`) and **image reverse/review** (`mode="reverse"`, metadata fast-path + cloud VLM).
-- Use `comfyui_lookup` proactively before guessing:
-  - Named characters: `comfyui_lookup(type="character", query=<exact user name>)` without translating or guessing a franchise. Keep verified identity and appearance; leave unknown traits unspecified. Use `type="character_posts"` only for post statistics and `type="copyright"` for AnimaDex series.
-  - Installed LoRAs / models: `comfyui_lookup(type="lora"|"model", model_family=..., query=...)`, and `type="model_info"` for full metadata/triggers. Use `comfyui_civitai_search` for online Civitai trigger words (`mode="models"/"version"`) or example recipes (`mode="images"`).
-  - Artists: `comfyui_lookup(type="artist", query=...)` when the user asks for a specific artist tag to verify it.
-- Use `comfyui_job` for session task status, queue inspection, cancellation, or recovery (`action="fetch"`), and `comfyui_system_stats` for GPU/global queue status. Never repeat internal task IDs in normal chat replies.
+| Tool | Purpose | Key Usage Notes |
+|---|---|---|
+| `comfyui_draw` | **Text-to-image (free OR recipe-based)** | Pass `model_family` for free generation OR `recipe="<name>"` to load a saved recipe (selective overrides like `size`, `seed`, `lora`, `steps`, `cfg` still work!). Supports `priority=true` (jump queue) and `partial_nodes=[...]` for fast draft/subgraph runs. |
+| `comfyui_edit` | **Image-to-image / inpainting / multi-ref edit** | Requires configured `edit_workflow`. Uses current/quoted message images (`image_index`/`image_indices`), last generated image, or `image_path`/`image_paths`. Supports `mask_path`/`mask_index` for inpainting and `priority=true`. Describe lighting integration, texture match, and invariants. |
+| `comfyui_prompt` | **Prompt optimize, reverse-engineer & visual critique** | `mode="optimize"` (`idea=...`), `mode="reverse"` (PNG metadata fast-path + VLM), `mode="critique"` (5-section visual QA). |
+| `comfyui_assets` | **Local ComfyUI asset search & deep inspection** | Search across `kind="model"\|"lora"\|"clip"\|"vae"\|"embedding"\|"folder"\|"node"\|"workflow"\|"all"`. Supports multi-token, bilingual aliases (`赛璐璐`/`水彩`/`光影`), and LoRA trigger search. Use `detail=true` for full safetensors metadata/hashes/triggers (`lora`/`model`), fast `/object_info/{class}` node specs (`node`), or compact slot+defaults summary (`workflow`). |
+| `comfyui_tags` | **External character, artist, copyright & Civitai lookup** | `type="character"` (pass exact user name, never self-translate!), `character_posts`, `artist`, `copyright`, `civitai_images`, `civitai_models`, `civitai_version`, `civitai_by_hash` (100% exact LoRA trigger lookup using `model_hash` from `comfyui_assets(detail=true)`!). |
+| `comfyui_recipe` | **Manage saved recipes** | `action="list"` (searchable by `query`/`model_family`), `action="get"` (compact details), `action="save"`, and admin-gated `action="delete"`. To draw with a recipe, pass `recipe` to `comfyui_draw`. |
+| `comfyui_job` | **Track, cancel, browse history, fetch or preview jobs** | `action="status"` (live WS node/step/percent progress—**never loop-poll**), `queue`, `cancel`, `history` (filterable by `query`/`status`/`model_family`, shows prompt snippet & duration), `fetch` (recover files), `preview` (compact WebP thumbnail for internal review only). |
+| `comfyui_server` | **System telemetry, workflow pre-flight validation & admin ops** | Always enabled: `action="stats"` (GPU VRAM, `torch_vram_free`, queue depth, server capabilities) and `action="validate_workflow"` (fast pre-flight check of classes, links, combo values & ranges before submitting custom graphs). Admin-gated (`allow_llm_unsafe_tools`): `free_memory` (reports freed VRAM), `upload_file`, `logs`, `clear_queue`. |
 
-## Write prompts for the selected family
+## Write Prompts for the Selected Family
 
 Check the family's `prompt_style` and read the matching first-hop guide before writing:
 
@@ -50,17 +53,28 @@ Check the family's `prompt_style` and read the matching first-hop guide before w
 
 Where an older upstream chapter conflicts with this plugin's creative direction (such as legacy chapter bans on lighting tags or mandatory `facing viewer`), follow this `SKILL.md` and the family's `scenario/` guide. Preserve all SFW and NSFW rules and libraries for adult/consensual requests.
 
-## Select models, artists, and LoRAs proactively
+## Optimal End-to-End Workflows
 
-- Use the exact `model_family` configured in `comfyui_draw`. When multiple families are configured, choose the family that best fits the requested medium (e.g. `anima` for 2D anime illustration & Danbooru tags, `moss` / `qwen` for natural-language scenes, precise in-image typography, or realistic photography, `krea2` for natural-language artistic prose). Do not guess a family from a filename or silently switch servers.
-- Actively curate compatible LoRAs and verified aesthetics when the workflow supports them (`lora` / `artist` slots):
-  - Search with `comfyui_lookup(type="lora", model_family=..., query=...)` by style, mood, character, clothing, or detail helper—even if the user did not say "LoRA". For a named character, search with the character keyword from `comfyui_lookup(type="character")`.
-  - Pass LoRAs as `[{"name": "file.safetensors", "strength": 0.7}]` using recommended weights from metadata when provided; preserve fixed accelerator LoRAs in the workflow. Pass `lora=[]` only when removing optional LoRAs on a LoRA-mapped workflow; omit `lora` completely when the workflow has no LoRA mapping.
-  - Always include known trigger words for every active LoRA (including LoRAs already embedded in a workflow) via `trigger_words` or directly inside a character block when multi-character separation requires it. Resolve documented style placeholders (like `@style_name`) from model descriptions instead of sending placeholders literally or inventing unverified triggers.
-  - For families supporting Danbooru artist tags (`anima`), verify artist tokens with `comfyui_lookup(type="artist")` and pass them verbatim in `artist` (with `@`). Use `artist_mode="append"` when layering onto an existing style, or `"replace"` when swapping artists. For `moss` / natural-language models that drop personal artist names, express style through concrete medium, brushwork, lighting, and palette—or a compatible style LoRA.
-- Curate varied combinations instead of repeating one stale artist or LoRA every turn. Record exact filenames, weights, triggers, and seeds when a mix looks great.
+1. **Discovering LoRAs & Trigger Words (1–2 turns)**:
+   - Call `comfyui_assets(kind="lora", model_family=<family>, query=<style/character/concept>)`. Compact results already include `weight` and `triggers`.
+   - If triggers are missing or you need full notes/specs, call `comfyui_assets(kind="lora", query=<exact filename>, detail=true)` to inspect live safetensors metadata + `model_hash`.
+   - If `model_hash` is returned and triggers are still empty, call `comfyui_tags(type="civitai_by_hash", hash=<model_hash>)` for exact version match. Never hallucinate triggers.
+   - Pass LoRAs as `[{"name": "file.safetensors", "strength": 0.7}]` using recommended weights; pass `lora=[]` only to disable optional LoRAs on a LoRA-mapped workflow.
+2. **Recipe-Based Drawing with Selective Overrides (1–2 turns)**:
+   - Call `comfyui_recipe(action="list", query=...)` if recipe name is unknown.
+   - Call `comfyui_draw(recipe="<name>", prompt=<rich prompt>, size=...)`—you can still override `seed`, `size`, `lora`, or `steps` without leaving recipe mode!
+3. **Custom Workflow Inspection & Pre-Flight Validation**:
+   - Inspect mapped slots & defaults cleanly via `comfyui_assets(kind="workflow", query=<name>, detail=true)` (never dump raw JSON).
+   - Inspect a specific node's inputs/enums/tooltips via `comfyui_assets(kind="node", query=<ClassName>, detail=true)`.
+   - Validate custom/edited workflow JSON via `comfyui_server(action="validate_workflow", workflow=...)` before submitting.
+4. **Structured Error Recovery**:
+   - `NOT_FOUND` / `AMBIGUOUS_MATCH` / `FAMILY_MISMATCH`: pick directly from the returned `error.candidates` in 1 retry—no extra search turn needed.
+   - `WORKFLOW_INVALID`: fix the exact `{node_id, input, valid_sample}` reported in `error.details`.
+   - `OOM_ERROR`: if admin-gated `free_memory` is available, call `comfyui_server(action="free_memory", unload_models=true)` and lower `megapixels` or resolution before retrying once; otherwise advise the user cleanly.
+   - `SUBMIT_UNCERTAIN` (`POST /prompt` read timeout): **HARD RULE — NEVER auto-resubmit!** Call `comfyui_job(action="queue")` first to verify whether ComfyUI accepted the job.
 
-## Reply after a tool call
+## Reply After a Tool Call (No-Poll Contract)
 
-- Generation and editing tools return a queued acknowledgement. Reply briefly in character about what you are drawing or tweaking without echoing internal task IDs, parameter checklists, or stock system phrases.
-- Wait for the background completion event; never poll repeatedly or re-send delivered images. Do not invent visual judgments about the output unless you actually inspect the returned image.
+- `comfyui_draw` and `comfyui_edit` return a compact JSON queued receipt with `internal.do_not_echo=true`. Reply briefly in character about what you are drawing or tweaking without echoing internal task IDs (`C000...` / `prompt_id`), raw JSON keys, or stock system phrases.
+- **Never loop-poll `comfyui_job(action="status")`**—the background queue automatically delivers finished images and wakes you up. Only call `comfyui_job(action="status")` when the user explicitly asks for progress.
+- Do not invent visual judgments about the output unless you actually inspect the returned image (`comfyui_prompt(mode="critique")` or `comfyui_job(action="preview")`).

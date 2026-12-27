@@ -1,83 +1,367 @@
-"""生成任务状态、取消与输出取回。"""
+"""Job status, queue, cancellation, history, fetch & preview tool (`comfyui_job`)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
+from typing import Any
+
 from astrbot.api import FunctionTool
-from astrbot.core.agent.run_context import ContextWrapper
-from astrbot.core.astr_agent_context import AstrAgentContext
-from pydantic import ConfigDict
-from pydantic import Field
-from pydantic.dataclasses import dataclass
+
+try:
+    from astrbot.api.agents import AstrAgentContext, ContextWrapper
+except ImportError:
+    from astrbot.core.agent.run_context import ContextWrapper
+    from astrbot.core.astr_agent_context import AstrAgentContext
+
+from ..clients.comfyui import ComfyUIClient, execution_error_message
 from ..generation.queue import ACTIVE
+from ..generation.receipts import hide_task_ids, mark_task_reply
 from ..generation.recovery import recover_outputs
-from ..generation.receipts import INTERNAL_ID_NOTICE
-from ..generation.receipts import hide_task_ids
-from ..generation.receipts import mark_task_reply
-from ..generation.receipts import task_reference
-from ..clients.comfyui import ComfyUIClient
-from ..clients.comfyui import execution_error_message
+from ..resources.search_index import search_history
 from .common import _event_scope, _last_prompt_id
+from .formatters import ErrorCode, err, ok_action, ok_item, ok_list
 
 
-@dataclass(config=ConfigDict(arbitrary_types_allowed=True))
-class ComfyuiJobTool(FunctionTool[AstrAgentContext]):
-    """按 prompt_id 查询任务状态 / 等待 / 取消（等价 MCP job）。"""
+_JOB_DESCRIPTION = (
+    "Inspect generation job progress, view active queue, cancel a task, browse/search backend "
+    "history, fetch completed outputs, or inspect a lightweight WebP preview.\n"
+    "When NOT to use: do NOT poll action='status' in a loop — completed jobs notify and send "
+    "images automatically. Only check status when the user asks.\n"
+    "Typical flow: omit task_id/prompt_id to target the latest task in this session; "
+    "use action='history' to locate past prompt_ids, then action='fetch' or action='preview'. "
+    "Never echo internal task_id/prompt_id to the user."
+)
 
-    name: str = "comfyui_job"
-    description: str = (
-        "按任务编号或 prompt_id 查询生成任务状态或取消任务。"
-        "action=status：查询状态与输出；action=wait：返回队列任务当前状态；"
-        "action=cancel：中断任务；action=queue：查看本会话的生成队列；"
-        "action=history：查看 ComfyUI 后端最近执行记录，可拿到历史 prompt_id 后配合 fetch 取回输出；"
-        "action=fetch：复用或补下载输出图片。fetch 也支持显式 prompt_id 查询后端历史输出。"
-        "不传编号时查询本会话最近的任务。结合原请求和当前人格自然说明结果，不照读状态字段；编号仅为内部标记，不用向用户声明或复述。插件队列任务自动通知完成，wait 也立即返回状态，无需反复查询。"
-    )
-    parameters: dict = Field(
-        default_factory=lambda: {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["status", "wait", "cancel", "queue", "history", "fetch"],
-                    "description": "操作：status=查状态（默认），wait=查当前状态，cancel=取消，queue=本会话队列，history=后端最近记录，fetch=取回图片",
-                },
-                "prompt_id": {
-                    "type": "string",
-                    "description": "插件任务编号或 ComfyUI prompt_id，可选；不传用本会话最近任务",
-                },
-                "task_id": {
-                    "type": "string",
-                    "description": "插件任务编号；与 prompt_id 二选一",
-                },
+
+def _build_job_schema() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["status", "queue", "cancel", "history", "fetch", "preview"],
+                "description": (
+                    "Operation: status=live progress & state (default), queue=session & backend queue, "
+                    "cancel=abort/dequeue task, history=search/list ComfyUI history, "
+                    "fetch=download/recover output files locally, preview=lightweight WebP thumbnail for internal review."
+                ),
             },
+            "task_id": {
+                "type": "string",
+                "description": "Plugin task ID (optional; omit to target latest session task).",
+            },
+            "prompt_id": {
+                "type": "string",
+                "description": "ComfyUI backend prompt_id (optional; use for history/fetch/preview/cancel).",
+            },
+            "query": {
+                "type": "string",
+                "description": "Search keyword for action='history' (matches prompt snippet, status, outputs).",
+            },
+            "status": {
+                "type": "string",
+                "description": "Filter action='history' by status (e.g. success, error).",
+            },
+            "model_family": {
+                "type": "string",
+                "description": "Filter action='history' by model family.",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Page size for action='history' (1-20, default 8).",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Pagination offset for action='history' (default 0).",
+            },
+        },
+        "required": ["action"],
+    }
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_prompt_snippet(workflow: Any) -> str:
+    if not isinstance(workflow, dict):
+        return ""
+    texts: list[str] = []
+    for node in workflow.values():
+        if not isinstance(node, dict):
+            continue
+        cls = str(node.get("class_type") or "")
+        inputs = node.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            continue
+        if "CLIPTextEncode" in cls or "Prompt" in cls:
+            for key in ("text", "prompt", "positive"):
+                val = inputs.get(key)
+                if isinstance(val, str) and val.strip() and len(val.strip()) > 2:
+                    texts.append(" ".join(val.split())[:120])
+                    break
+        if len(texts) >= 2:
+            break
+    return " | ".join(texts)[:160]
+
+
+class ComfyuiJobTool(FunctionTool[AstrAgentContext]):
+    """Generation job status, queue, cancel, history, fetch & preview tool (`comfyui_job`)."""
+
+    def __init__(
+        self,
+        client: ComfyUIClient | None = None,
+        config: dict[str, Any] | None = None,
+        *,
+        queue: Any = None,
+        image_cache: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        self.name = "comfyui_job"
+        self.description = _JOB_DESCRIPTION
+        self.parameters = _build_job_schema()
+        self.handler = None
+        self.handler_module_path = None
+        self.active = True
+        self.is_background_task = False
+        self.execution_timeout = None
+
+        self.client = client
+        self.config = config or {}
+        self.shared: dict[str, Any] = kwargs.get("shared") if isinstance(kwargs.get("shared"), dict) else {}
+        self._queue = queue
+        self.image_cache = image_cache
+        out_dir = kwargs.get("output_dir")
+        if out_dir is None and image_cache is not None:
+            out_dir = getattr(image_cache, "root", None) or getattr(image_cache, "output_dir", None)
+        self.output_dir: Path | None = Path(out_dir) if out_dir is not None else None
+
+    def _get_queue(self) -> Any:
+        return self._queue if self._queue is not None else self.shared.get("generation_queue")
+
+    async def _action_status(self, context: Any, identifier: str) -> str:
+        queue = self._get_queue()
+        scope = _event_scope(context)
+        if queue is not None and hasattr(queue, "describe_job_structured"):
+            info = queue.describe_job_structured(identifier or None, scope)
+            if info is not None:
+                return ok_item(
+                    "job",
+                    info,
+                    extra={
+                        "internal": {
+                            "task_id": info.get("task_id"),
+                            "prompt_id": info.get("prompt_id"),
+                            "do_not_echo": True,
+                        },
+                        "next_steps": [
+                            "Do NOT poll status in a loop; completion is pushed automatically."
+                            if info.get("state") in ACTIVE
+                            else "任务已结束，按当前人格自然告知结果，勿复述内部编号。"
+                        ],
+                    },
+                )
+            if not identifier:
+                return err(
+                    ErrorCode.NOT_FOUND,
+                    "当前会话没有可查询的生成任务。",
+                    recovery=["用 action='history' 查看 ComfyUI 后端历史记录。"],
+                )
+
+        if self.client is None:
+            return err(ErrorCode.COMFYUI_UNREACHABLE, "ComfyUI 客户端未初始化。")
+        pid = identifier or _last_prompt_id(self.shared, context)
+        if not pid:
+            return err(
+                ErrorCode.NOT_FOUND,
+                "没有可用的 prompt_id（请先发起生成或传入 prompt_id）。",
+            )
+
+        snap = self.client.get_execution_snapshot(pid) if hasattr(self.client, "get_execution_snapshot") else {}
+        job = await self.client.get_job(pid) if hasattr(self.client, "get_job") else None
+        if job is None:
+            entry = await self.client.get_history_entry(pid)
+            if entry is not None:
+                st = entry.get("status") or {}
+                job = {
+                    "prompt_id": pid,
+                    "status": st.get("status_str") or "completed",
+                    "error": execution_error_message(st) if st.get("status_str") == "error" else None,
+                    "outputs": entry.get("outputs") or {},
+                }
+        if job is None and not snap:
+            return err(ErrorCode.NOT_FOUND, "未找到该任务（可能已过期或不存在）。")
+        merged = {**(job or {"prompt_id": pid}), **({"progress": snap} if snap else {})}
+        return ok_item(
+            "job",
+            merged,
+            extra={
+                "internal": {"prompt_id": pid, "do_not_echo": True},
+                "next_steps": ["Do NOT poll; report status naturally without echoing internal IDs."],
+            },
+        )
+
+    async def _action_queue(self, context: Any) -> str:
+        queue = self._get_queue()
+        scope = _event_scope(context)
+        session_info = (
+            queue.describe_queue_structured(scope)
+            if queue is not None and hasattr(queue, "describe_queue_structured")
+            else None
+        )
+        backend_depth = None
+        backend_jobs: list[dict[str, Any]] = []
+        if self.client is not None:
+            depth_task = (
+                self.client.get_queue_depth()
+                if hasattr(self.client, "get_queue_depth")
+                else asyncio.sleep(0, result=None)
+            )
+            jobs_task = (
+                self.client.get_jobs(status="pending,in_progress", limit=10)
+                if hasattr(self.client, "get_jobs")
+                else asyncio.sleep(0, result=[])
+            )
+            depth_res, jobs_res = await asyncio.gather(depth_task, jobs_task, return_exceptions=True)
+            if isinstance(depth_res, int):
+                backend_depth = depth_res
+            if isinstance(jobs_res, list):
+                backend_jobs = jobs_res[:10]
+
+        payload: dict[str, Any] = {
+            "session_queue": session_info,
+            "backend_queue_remaining": backend_depth,
+            "backend_active_jobs": [
+                {
+                    "status": j.get("status"),
+                    "number": j.get("number"),
+                }
+                for j in backend_jobs
+            ],
         }
-    )
-    client: ComfyUIClient | None = None
-    shared: dict = Field(default_factory=dict)
+        return ok_item(
+            "queue",
+            {k: v for k, v in payload.items() if v is not None},
+            extra={"internal": {"do_not_echo": True}},
+        )
 
-    output_dir: Path | None = None
+    async def _action_cancel(self, context: Any, identifier: str) -> str:
+        queue = self._get_queue()
+        scope = _event_scope(context)
+        if queue is not None:
+            msg = await queue.action("cancel", identifier, scope, include_ids=False)
+            if "失败" in msg or "没有" in msg:
+                return err(ErrorCode.NOT_FOUND, msg)
+            return ok_action("cancelled", data={"message": msg}, internal={"do_not_echo": True})
 
-    async def _fetch(self, context, identifier, kwargs):
+        if self.client is None:
+            return err(ErrorCode.COMFYUI_UNREACHABLE, "ComfyUI 客户端未初始化。")
+        pid = identifier or _last_prompt_id(self.shared, context)
+        if not pid:
+            return err(ErrorCode.INVALID_ARGUMENT, "没有可取消的 prompt_id。")
+        if hasattr(self.client, "cancel_job"):
+            res = await self.client.cancel_job(pid)
+            if res.get("ok"):
+                return ok_action("cancelled", data={"method": res.get("method")}, internal={"prompt_id": pid, "do_not_echo": True})
+            return err(ErrorCode.NOT_FOUND, f"取消失败（method={res.get('method')}）。")
+        ok = await self.client.interrupt(prompt_id=pid)
+        return (
+            ok_action("cancelled", internal={"prompt_id": pid, "do_not_echo": True})
+            if ok
+            else err(ErrorCode.COMFYUI_UNREACHABLE, "取消失败：无法连接 ComfyUI。")
+        )
+
+    async def _action_history(self, kwargs: dict[str, Any]) -> str:
+        if self.client is None:
+            return err(ErrorCode.COMFYUI_UNREACHABLE, "ComfyUI 客户端未初始化。")
+        query = str(kwargs.get("query") or "").strip()
+        status_filter = str(kwargs.get("status") or "").strip() or None
+        family_filter = str(kwargs.get("model_family") or "").strip() or None
+        limit = _clamp_int(kwargs.get("limit"), 8, 1, 20)
+        offset = _clamp_int(kwargs.get("offset"), 0, 0, 1000)
+
+        fetch_count = max(limit + offset, 20) if (query or status_filter or family_filter) else limit
+        rows = await self.client.list_history(fetch_count, offset=0 if (query or status_filter or family_filter) else offset)
+        if not rows:
+            return ok_list("history", [], total=0, offset=offset, hint="ComfyUI 后端暂无历史记录。")
+
+        enriched = []
+        for row in rows:
+            enriched.append(
+                {
+                    "prompt_id": row.get("prompt_id"),
+                    "number": row.get("number"),
+                    "status": row.get("status") or "",
+                    "prompt": _extract_prompt_snippet(row.get("workflow")),
+                    "duration_ms": row.get("duration_ms"),
+                    "cached_nodes": len(row.get("cached_nodes") or []),
+                    "images": (row.get("images") or [])[:4],
+                    "gifs": (row.get("gifs") or [])[:2],
+                    "videos": (row.get("videos") or [])[:2],
+                    "audio": (row.get("audio") or [])[:2],
+                    "text": (row.get("text") or [])[:2],
+                }
+            )
+        if query or status_filter or family_filter:
+            res = search_history(
+                enriched,
+                query,
+                status=status_filter,
+                model_family=family_filter,
+                limit=limit,
+                offset=offset,
+            )
+            items = res["items"]
+            total = res["total"]
+        else:
+            items = enriched[:limit]
+            total = offset + len(items)
+        cleaned = [{k: v for k, v in it.items() if v not in (None, "", [], 0)} for it in items]
+        return ok_list(
+            "history",
+            cleaned,
+            total=total,
+            offset=offset,
+            scope={"query": query or None, "status": status_filter},
+            hint="传 action='fetch' 或 action='preview' 并附带 prompt_id 可取回输出图片。",
+        )
+
+    async def _action_fetch(self, context: Any, identifier: str, kwargs: dict[str, Any]) -> str:
         if self.output_dir is None:
-            return "下载失败：插件输出目录未配置。"
-        queue = self.shared.get("generation_queue")
-        job = queue.find(identifier, _event_scope(context)) if queue is not None else None
+            return err(ErrorCode.INTERNAL_ERROR, "插件输出目录未配置。")
+        if self.client is None:
+            return err(ErrorCode.COMFYUI_UNREACHABLE, "ComfyUI 客户端未初始化。")
+        queue = self._get_queue()
+        scope = _event_scope(context)
+        job = queue.find(identifier, scope) if queue is not None else None
         if job is not None:
             if job["state"] in ACTIVE:
-                return queue.describe(job, include_ids=False) + "\n后台仍在处理，完成后可取回图片。"
+                return err(
+                    ErrorCode.INVALID_ARGUMENT,
+                    "任务仍在后台处理中，完成后会自动发送，无需提前取回。",
+                )
             pid = job.get("prompt_id")
             images, paths = job.get("images") or [], job.get("paths") or []
         else:
-            known_task = queue is not None and (identifier.upper() in queue.jobs or any(
-                item.get("prompt_id") == identifier for item in queue.jobs.values()))
+            known_task = queue is not None and (
+                identifier.upper() in queue.jobs
+                or any(item.get("prompt_id") == identifier for item in queue.jobs.values())
+            )
             if known_task or kwargs.get("task_id") or (queue is not None and not kwargs.get("prompt_id")):
-                return "下载失败：当前会话没有该任务。"
+                return err(ErrorCode.NOT_FOUND, "当前会话没有该任务。")
             pid = str(kwargs.get("prompt_id") or "").strip() or _last_prompt_id(self.shared, context)
             images, paths = [], []
         if not pid:
-            return "下载失败：任务尚未提交或没有可用的 prompt_id。"
+            return err(ErrorCode.NOT_FOUND, "任务尚未提交或没有可用的 prompt_id。")
+
         cache = self.shared.setdefault("fetched_outputs", {})
         previous = cache.get(pid)
         if previous:
@@ -90,107 +374,107 @@ class ComfyuiJobTool(FunctionTool[AstrAgentContext]):
             for old_key in list(cache)[:-128]:
                 cache.pop(old_key, None)
         if error:
-            return "补下载失败：" + hide_task_ids(error, [pid])
+            return err(ErrorCode.COMFYUI_UNREACHABLE, hide_task_ids(error, [pid]))
         if job is not None and paths != job.get("paths"):
             await queue._update(job, paths=paths)
-        return "输出图片本地路径：\n" + "\n".join(paths)
-
-    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        identifier = str(kwargs.get("task_id") or kwargs.get("prompt_id") or "").strip()
-        action = str(kwargs.get("action") or "status").strip().lower()
-        mark_task_reply(context, self.shared, identifiers=[identifier])
-        result = await self._call(context, **kwargs)
-        if INTERNAL_ID_NOTICE in result:
-            return result
-        queue = self.shared.get("generation_queue")
-        if action == "queue":
-            reference = INTERNAL_ID_NOTICE
-        elif queue is not None:
-            job = queue.find(identifier, _event_scope(context))
-            if job is None and kwargs.get("prompt_id") and action == "fetch":
-                job = {"prompt_id": identifier}
-            reference = task_reference(job or {})
-        else:
-            reference = task_reference({"prompt_id": identifier or _last_prompt_id(self.shared, context)})
-        return result + "\n" + reference
-
-    async def _call(self, context: ContextWrapper[AstrAgentContext], **kwargs) -> str:
-        action = str(kwargs.get("action") or "status").strip().lower()
-        queue = self.shared.get("generation_queue")
-        identifier = str(kwargs.get("task_id") or kwargs.get("prompt_id") or "").strip()
-        if action not in {"status", "wait", "cancel", "queue", "history", "fetch"}:
-            return "操作无效：支持 status / wait / cancel / queue / history / fetch。"
-        if action == "fetch":
-            return await self._fetch(context, identifier, kwargs)
-        if action == "history":
-            rows = await self.client.list_history(10)
-            if not rows:
-                return "ComfyUI 后端暂无执行记录（历史为空或服务端已清空）。"
-            lines = ["【ComfyUI 最近任务】"]
-            for row in rows:
-                status = row.get("status") or "?"
-                images = row.get("images") or []
-                image_note = f"，输出 {len(images)} 张: {images[0]}" if images else "，无图片输出"
-                wf_note = "" if row.get("has_workflow") else "（无工作流快照）"
-                lines.append(f"#{row.get('number')} {status}{image_note}{wf_note} prompt_id={row.get('prompt_id')}")
-            lines.append("用 action=fetch + prompt_id 可取回对应输出图片。")
-            return "\n".join(lines)
-        if queue is not None:
-            return await queue.action(action, identifier, _event_scope(context), include_ids=action == "queue")
-        pid = str(kwargs.get("prompt_id") or "").strip() or _last_prompt_id(
-            self.shared, context
+        return ok_action(
+            "fetched",
+            data={"paths": paths, "count": len(paths)},
+            internal={"prompt_id": pid, "do_not_echo": True},
         )
 
-        if action == "queue":
-            queue = await self.client.get_queue()
-            if queue is None:
-                return "查询失败：无法连接 ComfyUI。"
-            running = [str(item[1]) for item in queue.get("queue_running") or [] if isinstance(item, (list, tuple)) and len(item) > 1]
-            pending = [str(item[1]) for item in queue.get("queue_pending") or [] if isinstance(item, (list, tuple)) and len(item) > 1]
-            return f"运行中: {len(running)} | 待执行: {len(pending)}"
-
+    async def _action_preview(self, context: Any, identifier: str) -> Any:
+        if self.client is None:
+            return err(ErrorCode.COMFYUI_UNREACHABLE, "ComfyUI 客户端未初始化。")
+        queue = self._get_queue()
+        scope = _event_scope(context)
+        pid = ""
+        if queue is not None:
+            job = queue.find(identifier, scope)
+            if job is not None:
+                pid = str(job.get("prompt_id") or "")
         if not pid:
-            return "查询失败：没有可用的 prompt_id（先运行一次生成，或显式传入 prompt_id）。"
+            pid = identifier or _last_prompt_id(self.shared, context)
+        if not pid:
+            return err(ErrorCode.NOT_FOUND, "没有可预览的任务 prompt_id。")
 
+        img_bytes: bytes | None = None
+        mime_type = "image/webp"
+        source = "live_ws"
+
+        # 1) 优先取实时 WS 二进制预览帧（任务运行中即可看图）
+        if hasattr(self.client, "get_execution_preview"):
+            live = self.client.get_execution_preview(pid)
+            if live is not None:
+                img_bytes, meta = live
+                mime_type = str(meta.get("image_type") or "image/jpeg")
+
+        # 2) 回退从历史记录下载 /view?preview=webp;75 轻量缩略图
+        if img_bytes is None:
+            source = "history_webp"
+            entry = await self.client.get_history_entry(pid)
+            if isinstance(entry, dict):
+                outputs = entry.get("outputs") or {}
+                first_img = None
+                for node_out in outputs.values():
+                    if isinstance(node_out, dict) and node_out.get("images"):
+                        first_img = node_out["images"][0]
+                        break
+                if isinstance(first_img, dict) and first_img.get("filename"):
+                    img_bytes = await self.client.download_image(
+                        str(first_img["filename"]),
+                        subfolder=str(first_img.get("subfolder") or ""),
+                        preview="webp;75",
+                        image_type=str(first_img.get("type") or "output"),
+                    )
+                    mime_type = "image/webp"
+
+        if not img_bytes:
+            return err(
+                ErrorCode.NOT_FOUND,
+                "当前尚无可用预览图（任务可能仍在排队或尚未产生输出）。",
+            )
+
+        guard_note = (
+            f"已加载轻量预览图（source={source}, bytes={len(img_bytes)}）。"
+            "仅供内部审图，图片已发送/无需调用 send_message_to_user 重复发送；勿向用户复述内部编号。"
+        )
+        try:
+            import mcp.types as mcp_types
+
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            return mcp_types.CallToolResult(
+                content=[
+                    mcp_types.TextContent(type="text", text=guard_note),
+                    mcp_types.ImageContent(type="image", data=b64, mimeType=mime_type),
+                ]
+            )
+        except Exception:
+            return ok_action(
+                "preview_ready",
+                data={"source": source, "bytes": len(img_bytes), "mime_type": mime_type, "note": guard_note},
+                internal={"prompt_id": pid, "do_not_echo": True},
+            )
+
+    async def call(self, context: ContextWrapper[AstrAgentContext], **kwargs: Any) -> Any:
+        action = str(kwargs.get("action") or "status").strip().lower()
+        identifier = str(kwargs.get("task_id") or kwargs.get("prompt_id") or "").strip()
+        mark_task_reply(context, self.shared, identifiers=[identifier])
+
+        if action == "status":
+            return await self._action_status(context, identifier)
+        if action == "queue":
+            return await self._action_queue(context)
         if action == "cancel":
-            ok = await self.client.interrupt(prompt_id=pid)
-            return "已请求取消任务。" if ok else "取消失败：无法连接 ComfyUI。"
-
-        if action == "wait":
-            while True:
-                entry, wait_error = await self.client.wait_for_history(pid)
-                if wait_error:
-                    return hide_task_ids(wait_error, [pid])
-                if entry is not None:
-                    st = entry.get("status") or {}
-                    if st.get("status_str") == "error":
-                        return "任务失败：" + hide_task_ids(execution_error_message(st, "详见 ComfyUI 日志"), [pid])
-                    outputs = entry.get("outputs", {})
-                    n = sum(len(o.get("images", [])) for o in outputs.values())
-                    return f"任务已完成，输出图片 {n} 张。"
-                await asyncio.sleep(2)
-            return f"任务等待超时（{int(self.client.timeout)}s）。"
-
-        entry = await self.client.get_history_entry(pid)
-        if entry is None:
-            # 可能还在排队/运行中
-            queue = await self.client.get_queue()
-            if queue is not None:
-                running = [str(item[1]) for item in queue.get("queue_running") or [] if isinstance(item, (list, tuple)) and len(item) > 1]
-                pending = [str(item[1]) for item in queue.get("queue_pending") or [] if isinstance(item, (list, tuple)) and len(item) > 1]
-                if pid in running:
-                    return "任务正在运行中。"
-                if pid in pending:
-                    return "任务在待执行队列中。"
-            return "任务状态未知（可能已过期或不存在）。"
-        st = entry.get("status") or {}
-        if st.get("status_str") == "error":
-            return "任务失败：" + hide_task_ids(execution_error_message(st, "详见 ComfyUI 日志"), [pid])
-        outputs = entry.get("outputs", {})
-        images = []
-        for node_out in outputs.values():
-            images.extend(node_out.get("images", []))
-        if not images:
-            return "任务已完成，无图片输出。"
-        f = images[0]
-        return f"任务已完成。图片: {f.get('filename')}（subfolder: {f.get('subfolder', '')}）"
+            return await self._action_cancel(context, identifier)
+        if action == "history":
+            return await self._action_history(kwargs)
+        if action == "fetch":
+            return await self._action_fetch(context, identifier, kwargs)
+        if action == "preview":
+            return await self._action_preview(context, identifier)
+        return err(
+            ErrorCode.INVALID_ARGUMENT,
+            f"不支持的 action='{action}'。",
+            recovery=["action 支持：status / queue / cancel / history / fetch / preview。"],
+        )

@@ -1,26 +1,28 @@
-"""工具共用的参数解析与会话状态。"""
+"""工具共用的参数解析、AstrBot 跨版本类型导出、安全路径校验与会话状态。"""
 
 from __future__ import annotations
 
+import inspect
 import math
 from pathlib import Path
 from typing import Any
-from astrbot.api.message_components import Image
-from astrbot.api.message_components import Reply
-from astrbot.core.agent.run_context import ContextWrapper
-from astrbot.core.astr_agent_context import AstrAgentContext
-from ..generation.receipts import mark_task_reply
-from ..clients.comfyui import ComfyUIClient
-from ..clients.comfyui import execution_error_message
-from ..storage.recipes import RecipeStore
-from ..resources.catalog import exact_matches
 
+from astrbot.api.message_components import Image, Reply
+
+try:  # AstrBot 4.30+ 公开 Agent API
+    from astrbot.api.agents import AstrAgentContext, ContextWrapper
+except ImportError:  # AstrBot 4.16-4.29 兼容回退
+    from astrbot.core.agent.run_context import ContextWrapper
+    from astrbot.core.astr_agent_context import AstrAgentContext
+
+from ..clients.comfyui import ComfyUIClient, execution_error_message
+from ..generation.receipts import mark_task_reply
+from ..resources.catalog import exact_matches
+from ..storage.recipes import RecipeStore
+from .formatters import ErrorCode, err
 
 MAX_LLM_LIST_ITEMS = 30
-
-
 MAX_LLM_DETAIL_ITEMS = 8
-
 
 _ASYNC_GENERATION_HINT = (
     "提交后立即返回排队确认，可以继续聊天；完成后自动发送图片并通知。"
@@ -28,9 +30,17 @@ _ASYNC_GENERATION_HINT = (
 )
 
 
-def _number(value: Any, label: str, *, integer: bool = False,
-            minimum: float | None = None, maximum: float | None = None) -> int | float:
+def _number(
+    value: Any,
+    label: str,
+    *,
+    integer: bool = False,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> int | float:
     """Validate a generation number and return a plain finite int/float."""
+    if isinstance(value, bool):
+        raise ValueError(f"{label} 必须是数字")
     try:
         number = float(value)
     except (TypeError, ValueError) as e:
@@ -158,33 +168,129 @@ def _remember_image_path(shared: dict, context: ContextWrapper[AstrAgentContext]
             by_scope.pop(old_scope, None)
 
 
-async def _enqueue_generation(shared: dict, context, workflow: dict, history: dict,
-                              saved_recipe: dict | None = None) -> str | None:
+def _extract_event(event_or_context: Any) -> Any:
+    if event_or_context is None:
+        return None
+    if hasattr(event_or_context, "get_extra"):
+        return event_or_context
+    return getattr(getattr(event_or_context, "context", None), "event", None)
+
+
+def is_wakeup_guarded(event_or_context: Any) -> bool:
+    """Return True during a background completion wakeup turn where redraw/re-edit must be blocked."""
+    event = _extract_event(event_or_context)
+    if event is None or not hasattr(event, "get_extra"):
+        return False
+    meta = event.get_extra("agent_metadata")
+    return bool(
+        (isinstance(meta, dict) and meta.get("comfyui_completion_task_id"))
+        or event.get_extra("comfyui_completion_task_id")
+    )
+
+
+def wakeup_guard_envelope(event_or_context: Any) -> str | None:
+    """Return a structured WAKEUP_GUARD error envelope during completion wakeup turns."""
+    if not is_wakeup_guarded(event_or_context):
+        return None
+    return err(
+        ErrorCode.WAKEUP_GUARD,
+        "图片已由后台交付，本次完成唤醒仅用于向用户自然接话，无需重复生图、改图或轮询。",
+        recovery=["直接按当前人格向用户自然回复，不要再调用生图或任务工具。"],
+    )
+
+
+def _completion_wakeup_guard(context: ContextWrapper[AstrAgentContext] | None) -> str | None:
+    """Backward-compatible wrapper returning WAKEUP_GUARD envelope when active."""
+    return wakeup_guard_envelope(context)
+
+
+def format_client_error(exc: Any, *, default_code: ErrorCode = ErrorCode.INTERNAL_ERROR) -> str:
+    """Convert a ComfyUI client/transport exception or error dict into a standardized JSON envelope."""
+    from ..services.generation_service import map_error_to_envelope
+
+    return map_error_to_envelope(exc, default_code=default_code)
+
+
+async def _enqueue_generation(
+    shared: dict,
+    context,
+    workflow: dict,
+    history: dict,
+    saved_recipe: dict | None = None,
+) -> str | None:
     queue = shared.get("generation_queue")
     if queue is None:
         return None
     try:
-        receipt = await queue.enqueue(workflow, context.context.event, history=history, saved_recipe=saved_recipe)
+        receipt = await queue.enqueue(
+            workflow,
+            context.context.event,
+            history=history,
+            saved_recipe=saved_recipe,
+        )
         mark_task_reply(context, shared)
         return receipt
     except (OSError, ValueError) as error:
         return f"加入队列失败：{error}"
 
 
-def _completion_wakeup_guard(context: ContextWrapper[AstrAgentContext] | None) -> str | None:
-    """在完成唤醒轮的执行期拦截重复生图/改图，不修改 tools Schema 以保留 Prompt Cache。"""
-    event = getattr(getattr(context, "context", None), "event", None)
-    if event is None or not hasattr(event, "get_extra"):
-        return None
-    meta = event.get_extra("agent_metadata")
-    if (isinstance(meta, dict) and meta.get("comfyui_completion_task_id")) or event.get_extra(
-        "comfyui_completion_task_id"
-    ):
-        return (
-            "图片已由后台交付，本次完成唤醒仅用于向用户自然接话，"
-            "无需重复生图、改图或轮询。请直接回复用户。"
-        )
-    return None
+async def enqueue_generation_structured(
+    shared: dict,
+    context,
+    workflow: dict,
+    history: dict,
+    saved_recipe: dict | None = None,
+    *,
+    front: bool = False,
+    partial_execution_targets: list[str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Enqueue into GenerationQueue and return structured receipt metadata (or None if no queue)."""
+    queue = shared.get("generation_queue")
+    if queue is None:
+        return None, None
+    enriched_history = dict(history or {})
+    if front:
+        enriched_history["front"] = True
+    if partial_execution_targets:
+        enriched_history["partial_execution_targets"] = list(partial_execution_targets)
+    try:
+        kwargs: dict[str, Any] = {
+            "history": enriched_history,
+            "saved_recipe": saved_recipe,
+        }
+        try:
+            params = inspect.signature(queue.enqueue).parameters
+            if "front" in params:
+                kwargs["front"] = front
+            if "partial_execution_targets" in params and partial_execution_targets:
+                kwargs["partial_execution_targets"] = list(partial_execution_targets)
+        except (TypeError, ValueError):
+            pass
+        receipt = await queue.enqueue(workflow, context.context.event, **kwargs)
+        mark_task_reply(context, shared)
+    except (OSError, ValueError) as error:
+        return None, f"加入队列失败：{error}"
+
+    if isinstance(receipt, str) and receipt.startswith("加入队列失败"):
+        return None, receipt
+
+    scope = _event_scope(context)
+    job_id = str((shared.get("last_job_ids") or {}).get(scope) or "")
+    jobs = getattr(queue, "jobs", None) or {}
+    job = jobs.get(job_id) if job_id else None
+    active_count = sum(
+        1
+        for item in jobs.values()
+        if isinstance(item, dict) and item.get("state") in {"queued", "submitting", "running", "downloading"}
+    )
+    return (
+        {
+            "task_id": job_id or (job.get("id") if isinstance(job, dict) else ""),
+            "position": max(1, active_count),
+            "receipt": receipt,
+        },
+        None,
+    )
 
 
 def _message_images(context: ContextWrapper[AstrAgentContext]) -> list[Image]:
@@ -210,6 +316,65 @@ def _allowed_image_roots(output_dir: Path | None) -> list[Path]:
     except (ImportError, OSError, RuntimeError):
         pass
     return roots
+
+
+def resolve_allowed_upload_path(
+    path_str: str,
+    config: Any = None,
+    *,
+    output_dir: Path | None = None,
+    allow_arbitrary: bool = False,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> tuple[Path | None, ErrorCode | None, str | None]:
+    """Safely resolve a local file path for upload/edit tools with root allowlist & size cap."""
+    raw = str(path_str or "").strip()
+    if not raw:
+        return None, ErrorCode.INVALID_ARGUMENT, "文件路径不能为空。"
+    try:
+        resolved = Path(raw).expanduser().resolve(strict=True)
+    except (OSError, ValueError):
+        return None, ErrorCode.SOURCE_IMAGE_MISSING, f"无法读取文件：{raw}"
+    if not resolved.is_file():
+        return None, ErrorCode.SOURCE_IMAGE_MISSING, f"文件不存在或不是普通文件：{raw}"
+
+    if not allow_arbitrary:
+        effective_output = output_dir
+        if effective_output is None and isinstance(config, dict) and config.get("output_dir"):
+            effective_output = Path(str(config["output_dir"]))
+        roots = _allowed_image_roots(effective_output)
+        if not roots:
+            return (
+                None,
+                ErrorCode.PERMISSION_DENIED,
+                "未配置允许读取的文件根目录，出于安全策略已拒绝读取本地文件。",
+            )
+        in_root = False
+        for root in roots:
+            try:
+                resolved.relative_to(root)
+                in_root = True
+                break
+            except ValueError:
+                continue
+        if not in_root:
+            return (
+                None,
+                ErrorCode.PERMISSION_DENIED,
+                "仅允许读取本插件输出目录或 AstrBot data/temp 中的文件；需读取任意路径时请由管理员开启 allow_llm_unsafe_tools。",
+            )
+
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        return None, ErrorCode.SOURCE_IMAGE_MISSING, f"无法读取文件大小：{exc}"
+    if max_bytes > 0 and size > max_bytes:
+        limit_mb = max_bytes / (1024 * 1024)
+        return (
+            None,
+            ErrorCode.IMAGE_TOO_LARGE,
+            f"文件过大（{size / (1024 * 1024):.1f} MiB），不能超过 {limit_mb:.0f} MiB。",
+        )
+    return resolved, None, None
 
 
 def _resolve_allowed_image_paths(
@@ -326,9 +491,12 @@ async def _resolve_source_images(
 
 
 _RESOURCE_QUERY_PROPERTIES = {
-    "model_family": {"type": "string", "description": "资源家族，如 anima/krea2/sdxl/flux/illustrious；unknown 查未识别项。按名称搜索时可省略，按 LoRA 用途挑选时请填写生图家族"},
-    "limit": {"type": "integer", "description": "每页数量，默认 5，最多 10"},
-    "offset": {"type": "integer", "description": "分页偏移，默认 0；使用返回的 next_offset"},
+    "model_family": {
+        "type": "string",
+        "description": "资源家族，如 anima/krea2/sdxl/flux/illustrious；unknown 查未识别项。按名称搜索时可省略，按 LoRA 用途挑选时请填写生图家族",
+    },
+    "limit": {"type": "integer", "minimum": 1, "maximum": 15, "description": "每页数量，默认 5，最多 15"},
+    "offset": {"type": "integer", "minimum": 0, "description": "分页偏移，默认 0；使用返回的 next_offset"},
     "include_unknown": {"type": "boolean", "description": "同时显示家族未知项，默认 false；未知项需核实兼容性"},
 }
 
@@ -350,7 +518,7 @@ def _lora_array_schema(description: str) -> dict[str, Any]:
         "items": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "comfyui_lookup 返回的实际文件名"},
+                "name": {"type": "string", "description": "comfyui_assets 返回的实际文件名"},
                 "strength": {"type": "number", "description": "查询结果给出的推荐权重；省略则使用工作流默认权重"},
             },
             "required": ["name"],

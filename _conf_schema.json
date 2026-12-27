@@ -351,7 +351,7 @@
     "type": "bool",
     "default": false,
     "description": "允许 AI 调用高权限管理操作",
-    "hint": "开启后允许 AI 上传本地文件、释放 ComfyUI 显存及删除已保存配方；日常建议关闭。"
+    "hint": "默认已开放只读的 comfyui_server(action=validate_workflow) JSON 工作流预检；开启后额外解锁释放显存(free_memory)、上传本地文件(upload_file)、读取服务日志(logs)、清空队列(clear_queue)、按本地文件路径校验工作流及删除已保存配方(comfyui_recipe action=delete)。日常建议关闭。"
   },
   "_section_prompt_agent": {
     "description": "=== 三、提示词优化与反推（云端副代理） ===",

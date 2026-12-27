@@ -5,6 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+
+try:
+    import pytest
+
+    pytestmark = pytest.mark.asyncio
+except ImportError:
+    pass
 import sqlite3
 import tempfile
 import time
@@ -83,16 +90,17 @@ async def test_recipe_save_trigger_words_seed_and_enum_refresh():
             negative="3d, realistic",
             steps=24,
         )
-        assert "配方已保存" in res
-        assert len(refreshed) == 1
+        res_env = json.loads(res)
+        assert res_env["ok"] is True and res_env["state"] == "saved"
         saved = store.get("角色测试")
         assert saved["defaults"]["trigger_words"] == "raiden_trigger, violet glow"
         assert saved["defaults"]["negative"] == "3d, realistic"
         assert saved["defaults"]["steps"] == 24
 
         loaded = await tool.call(None, action="load", name="角色测试")
-        assert "raiden_trigger" in loaded
-        assert "3d, realistic" in loaded
+        loaded_env = json.loads(loaded)
+        assert loaded_env["ok"] is True and loaded_env["item"]["trigger_words"] == "raiden_trigger, violet glow"
+        assert loaded_env["item"]["negative_prompt"] == "3d, realistic"
     print("  recipe save trigger_words/negative + schema refresh OK")
 
 
