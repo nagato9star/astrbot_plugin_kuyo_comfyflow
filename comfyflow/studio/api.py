@@ -14,6 +14,8 @@ from astrbot.api import logger
 
 from ..clients.comfyui import (
     ComfyUIClient,
+    DEFAULT_SAMPLERS,
+    DEFAULT_SCHEDULERS,
 )
 from ..clients.vision import VisionInterrogateClient
 from ..resources.prompt_db import PromptKnowledgeBase
@@ -40,22 +42,12 @@ from ..workflows.slots import (
 )
 from ..workflows.builder import WorkflowBuilder
 from ..workflows.graph import validate_api_workflow, validate_ui_snapshot
+from ..workflows.validator import validate_workflow_graph
 
 PLUGIN_NAME = "astrbot_plugin_kuyo_comfyflow"
 
-SAMPLER_NAMES = [
-    "er_sde",
-    "euler",
-    "euler_ancestral",
-    "dpmpp_2m",
-    "dpmpp_2m_sde",
-    "dpmpp_3m_sde",
-    "dpmpp_sde",
-    "ddim",
-    "uni_pc",
-    "lcm",
-]
-SCHEDULERS = ["normal", "karras", "exponential", "sgm_uniform", "simple", "beta"]
+SAMPLER_NAMES = list(DEFAULT_SAMPLERS)
+SCHEDULERS = list(DEFAULT_SCHEDULERS)
 
 
 def _json(data: dict, status: int = 200):
@@ -161,10 +153,14 @@ class StudioApi:
         self.plugin_config = plugin_config if isinstance(plugin_config, dict) else {}
 
     def _refresh_draw_schema(self) -> None:
+        """Refresh static config-driven schemas (model_family / edit_workflow only).
+
+        Dynamic user data such as saved recipes must NEVER mutate LLM tool schemas,
+        preserving provider Prompt Cache prefixes mid-conversation.
+        """
         refresh_config_options(self.plugin_config, self.builder, self.store)
         for tool in (
             self.draw_tool,
-            self.recipe_draw_tool,
             self.reverse_prompt_tool,
             self.recipe_tool,
         ):
@@ -177,6 +173,10 @@ class StudioApi:
                 if self.edit_workflows is not None
                 else (self.families and self.families.editable_names())
             )
+
+    def _refresh_recipe_options(self) -> None:
+        """Update config UI dropdowns for recipes without mutating LLM tool schemas."""
+        refresh_config_options(self.plugin_config, self.builder, self.store)
 
     async def status(self) -> Any:
         force = _query("refresh") == "1"
@@ -203,11 +203,25 @@ class StudioApi:
                 connected = False
 
         resources, from_cache = {}, False
+        sampler_names = list(DEFAULT_SAMPLERS)
+        schedulers = list(DEFAULT_SCHEDULERS)
         if connected:
             try:
                 resources, from_cache = await self.client.list_resources(force_refresh=force)
             except Exception as e:
                 logger.warning(f"[ComfyUIDirect] 状态接口取资源失败: {e}")
+            if hasattr(self.client, "get_sampler_and_scheduler_options"):
+                try:
+                    opts = await self.client.get_sampler_and_scheduler_options()
+                    if isinstance(opts, dict):
+                        if opts.get("samplers"):
+                            sampler_names = list(opts["samplers"])
+                        if opts.get("schedulers"):
+                            schedulers = list(opts["schedulers"])
+                except Exception as e:
+                    debug_fn = getattr(logger, "debug", None)
+                    if callable(debug_fn):
+                        debug_fn(f"[ComfyUIDirect] 动态读取采样器列表失败，回退默认: {e}")
         prompt_db = await kb_task
         return _json(
             {
@@ -218,8 +232,8 @@ class StudioApi:
                 "resources": resources,
                 "system_stats": system_stats,
                 "prompt_db": prompt_db,
-                "sampler_names": SAMPLER_NAMES,
-                "schedulers": SCHEDULERS,
+                "sampler_names": sampler_names,
+                "schedulers": schedulers,
                 "default_workflow": self.builder.default_workflow,
                 "model_families": self.families.list() if self.families else [],
                 "edit_workflows": self.edit_workflows.list() if self.edit_workflows else [],
@@ -618,7 +632,7 @@ class StudioApi:
             save()
         # 运行中的 store 立即生效，不等插件重载
         self.store.preferred_default = name
-        self._refresh_draw_schema()
+        self._refresh_recipe_options()
         return _json({"ok": True, "default_recipe": name})
 
     async def get_recipe(self) -> Any:
@@ -655,7 +669,7 @@ class StudioApi:
             saved = self.store.save(body)
         except ValueError as e:
             return _json({"ok": False, "error": str(e)})
-        self._refresh_draw_schema()
+        self._refresh_recipe_options()
         return _json({"ok": True, "recipe": saved})
 
     async def delete_recipe(self) -> Any:
@@ -665,7 +679,7 @@ class StudioApi:
         removed = self.store.delete(rid or name)
         if not removed:
             return _json({"ok": False, "error": "配方不存在"})
-        self._refresh_draw_schema()
+        self._refresh_recipe_options()
         return _json({"ok": True, "name": name, "removed": removed})
 
     async def generate(self) -> Any:
@@ -675,7 +689,129 @@ class StudioApi:
             return _json({"ok": False, "error": str(exc)}, 400)
 
     async def generate_poll(self) -> Any:
-        return _json(await self.runs.poll(_query("pid").strip()))
+        preview = _query("preview").strip().lower() in {"1", "true", "yes"}
+        return _json(await self.runs.poll(_query("pid").strip(), preview=preview))
+
+    async def server_capabilities(self) -> Any:
+        force = _query("refresh") == "1"
+        caps_coro = (
+            self.client.probe_capabilities(force=force)
+            if hasattr(self.client, "probe_capabilities")
+            else asyncio.sleep(0, result={})
+        )
+        stats_coro = self.client.get_system_stats()
+        depth_coro = (
+            self.client.get_queue_depth()
+            if hasattr(self.client, "get_queue_depth")
+            else asyncio.sleep(0, result=None)
+        )
+        capabilities, system_stats, queue_depth = await asyncio.gather(
+            caps_coro, stats_coro, depth_coro, return_exceptions=True
+        )
+        crystools = (
+            self.client.get_crystools_stats()
+            if hasattr(self.client, "get_crystools_stats")
+            else None
+        )
+        return _json(
+            {
+                "ok": True,
+                "capabilities": capabilities if isinstance(capabilities, dict) else {},
+                "system_stats": system_stats if isinstance(system_stats, dict) else None,
+                "crystools": crystools,
+                "queue_depth": queue_depth if isinstance(queue_depth, int) else None,
+            }
+        )
+
+    async def server_workflows(self) -> Any:
+        directory = _query("dir") or "workflows/"
+        userdata_coro = (
+            self.client.list_server_workflows(directory=directory)
+            if hasattr(self.client, "list_server_workflows")
+            else asyncio.sleep(0, result=[])
+        )
+        templates_coro = (
+            self.client.get_workflow_templates()
+            if hasattr(self.client, "get_workflow_templates")
+            else asyncio.sleep(0, result={})
+        )
+        userdata_workflows, templates = await asyncio.gather(
+            userdata_coro, templates_coro, return_exceptions=True
+        )
+        return _json(
+            {
+                "ok": True,
+                "userdata_workflows": userdata_workflows if isinstance(userdata_workflows, list) else [],
+                "templates": templates if isinstance(templates, dict) else {},
+            }
+        )
+
+    async def import_server_workflow(self) -> Any:
+        body = await _body()
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_path:
+            return _json({"ok": False, "error": "缺少服务端工作流路径 path"}, 400)
+        if not hasattr(self.client, "get_server_workflow"):
+            return _json({"ok": False, "error": "当前客户端不支持服务端工作流读取"}, 501)
+        raw = await self.client.get_server_workflow(raw_path)
+        if not isinstance(raw, dict) or not raw:
+            return _json({"ok": False, "error": f"无法从 ComfyUI 读取工作流: {raw_path}"}, 404)
+        name = str(body.get("name") or "").strip()
+        if not name:
+            stem = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+            if stem.lower().endswith(".json"):
+                stem = stem[:-5]
+            name = "".join(ch if (ch.isalnum() or ch in "_-") else "-" for ch in stem).strip("-")[:64] or "server-workflow"
+        object_info = None
+        if is_ui_workflow(raw):
+            object_info = await self.client.get_object_info()
+            if not object_info:
+                return _json({"ok": False, "error": "无法获取节点定义以转换 UI 工作流"}, 503)
+        try:
+            wf = normalize_workflow(raw, object_info)
+            self.builder.save_template(name, wf, ui=raw if is_ui_workflow(raw) else None)
+        except (OSError, ValueError) as exc:
+            return _json({"ok": False, "error": str(exc)}, 400)
+        if self.profiles is not None:
+            self.profiles.ensure(name, wf)
+        refresh_config_options(self.plugin_config, self.builder, self.store)
+        return _json(self._workflow_payload(name, wf))
+
+    async def validate_workflow(self) -> Any:
+        body = await _body()
+        raw = body.get("workflow")
+        name = str(body.get("name") or "").strip()
+        if raw is None and name:
+            try:
+                raw = self.builder.load_template(name)
+            except (OSError, ValueError) as exc:
+                return _json({"ok": False, "error": str(exc)}, 404)
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return _json({"ok": False, "error": f"JSON 解析失败: {exc}"}, 400)
+        if not isinstance(raw, dict) or not raw:
+            return _json({"ok": False, "error": "请提供有效的 workflow 对象或已保存工作流 name"}, 400)
+
+        async def _provider(classes: list[str]) -> dict[str, dict]:
+            if hasattr(self.client, "get_nodes_info"):
+                return await self.client.get_nodes_info(classes)
+            obj = await self.client.get_object_info()
+            return {cls: obj[cls] for cls in classes if isinstance(obj, dict) and cls in obj}
+
+        replacements = None
+        if hasattr(self.client, "get_node_replacements"):
+            try:
+                replacements = await self.client.get_node_replacements()
+            except Exception:
+                replacements = None
+        result = await validate_workflow_graph(
+            raw,
+            _provider,
+            node_replacements=replacements if isinstance(replacements, dict) else None,
+        )
+        return _json({"ok": True, **result})
 
     async def interrupt(self) -> Any:
         body = await _body()
@@ -703,7 +839,7 @@ class StudioApi:
             )
         except ValueError as e:
             return _json({"ok": False, "error": str(e)})
-        self._refresh_draw_schema()
+        self._refresh_recipe_options()
         return _json({"ok": True, "recipe": saved})
 
     async def interrogate(self) -> Any:
@@ -831,7 +967,11 @@ def register_web_apis(
     )
     routes = [
         ("/status", api.status, ["GET"], "ComfyUI 状态"),
+        ("/server/capabilities", api.server_capabilities, ["GET"], "服务端能力与遥测"),
+        ("/server/workflows", api.server_workflows, ["GET"], "列出服务端工作流与模板"),
+        ("/server/workflows/import", api.import_server_workflow, ["POST"], "导入服务端工作流"),
         ("/workflows", api.list_workflows, ["GET"], "列出工作流"),
+        ("/workflows/validate", api.validate_workflow, ["POST"], "预检验证工作流"),
         ("/workflow", api.get_workflow, ["GET"], "获取工作流"),
         ("/workflow/nodes", api.get_node_definitions, ["GET"], "获取远端节点定义"),
         ("/workflow/import", api.import_workflow, ["POST"], "导入工作流"),

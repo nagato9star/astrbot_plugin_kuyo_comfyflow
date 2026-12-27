@@ -5,6 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+
+try:
+    import pytest
+
+    pytestmark = pytest.mark.asyncio
+except ImportError:
+    pass
 import json
 import struct
 import sys
@@ -250,21 +257,24 @@ async def test_tool_and_studio_api():
             context=SimpleNamespace(
                 event=SimpleNamespace(
                     unified_msg_origin="chat:1",
-                    message_obj=SimpleNamespace(message=[Reply(chain=[Image(comfy_img)])]),
+                    message_obj=SimpleNamespace(message=[Reply(id="r1", chain=[Image(str(comfy_img))])]),
                 )
             )
         )
         res_meta = await tool.call(ctx_meta)
-        assert "图片内嵌元数据 (comfyui)" in res_meta
-        assert "moonlit rooftop" in res_meta
+        meta_env = json.loads(res_meta)
+        assert meta_env["ok"] is True and meta_env["kind"] == "prompt_reverse"
+        assert meta_env["item"]["source"] == "metadata" and meta_env["item"]["format"] == "comfyui"
+        assert "moonlit rooftop" in meta_env["item"]["prompt"]
         assert calls == []
 
         # 2) read_metadata=False + model_family="anima" -> routes to danbooru VLM prompt
         res_forced = await tool.call(ctx_meta, read_metadata=False, model_family="anima", focus="只看服饰")
-        assert "视觉模型 (danbooru | provider:vision-main)" in res_forced
-        assert "1girl, red_scarf, night_city" in res_forced
+        forced_env = json.loads(res_forced)
+        assert forced_env["ok"] is True and forced_env["item"]["source"] == "vision"
+        assert forced_env["item"]["style"] == "danbooru" and forced_env["item"]["backend"] == "provider:vision-main"
+        assert "1girl, red_scarf, night_city" in forced_env["item"]["prompt"]
         assert "只看服饰" in calls[-1][1]
-        assert "comfyui_lookup" in res_forced
 
         # 3) Fallback to last_image_paths + natural style
         ctx_plain = SimpleNamespace(
@@ -276,12 +286,14 @@ async def test_tool_and_studio_api():
             )
         )
         res_last = await tool.call(ctx_plain, style="natural")
-        assert "视觉模型 (natural | provider:vision-main)" in res_last
-        assert "red scarf" in res_last
+        last_env = json.loads(res_last)
+        assert last_env["ok"] is True and last_env["item"]["style"] == "natural"
+        assert "red scarf" in last_env["item"]["prompt"]
 
         # 4) Reject outside path
         res_outside = await tool.call(ctx_plain, image_path=str(outside_img))
-        assert "反推失败" in res_outside
+        out_env = json.loads(res_outside)
+        assert out_env["ok"] is False and out_env["error"]["code"] == "SOURCE_IMAGE_MISSING"
 
         # 5) Unconfigured VLM on plain image gives helpful error
         tool_no_vlm = ComfyuiReversePromptTool(
@@ -291,7 +303,8 @@ async def test_tool_and_studio_api():
             families=families,
         )
         res_err = await tool_no_vlm.call(ctx_plain)
-        assert "尚未配置反推视觉模型" in res_err
+        err_env = json.loads(res_err)
+        assert err_env["ok"] is False and "尚未配置反推视觉模型" in err_env["error"]["message"]
 
         # 6) StudioApi.interrogate
         body = {}

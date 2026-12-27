@@ -48,6 +48,36 @@ def _read_slot_text(wf: dict, slots: dict, role: str) -> str:
     return str(val).strip() if isinstance(val, str) and val.strip() else ""
 
 
+def _get_cached_resources(comfy_client: Any) -> dict[str, Any]:
+    """Read cached ComfyUI resources via the public accessor, with mock fallback."""
+    if comfy_client is None:
+        return {}
+    getter = getattr(comfy_client, "get_cached_resources", None)
+    if callable(getter):
+        try:
+            resources = getter()
+            if isinstance(resources, dict):
+                return resources
+        except Exception:
+            pass
+    mem = getattr(comfy_client, "_memory_cache", None)
+    if isinstance(mem, dict):
+        resources = mem.get("resources")
+        if isinstance(resources, dict):
+            return resources
+    loader = getattr(comfy_client, "_load_cache", None)
+    if callable(loader):
+        try:
+            disk = loader()
+            if isinstance(disk, dict):
+                resources = disk.get("resources")
+                if isinstance(resources, dict):
+                    return resources
+        except Exception:
+            pass
+    return {}
+
+
 def suggest_character_loras(
     *,
     char_tags: list[str],
@@ -59,10 +89,7 @@ def suggest_character_loras(
     """当 idea 命中已知角色且本地缓存已有兼容 LoRA 时，顺手推荐给主代理以省去额外 lookup 轮次。"""
     if not char_tags or comfy_client is None:
         return []
-    mem = getattr(comfy_client, "_memory_cache", None)
-    if not isinstance(mem, dict):
-        return []
-    resources = mem.get("resources") or {}
+    resources = _get_cached_resources(comfy_client)
     lora_names = resources.get("lora_name") or []
     lora_meta = resources.get("lora_meta") or {}
     if not lora_names:
@@ -238,16 +265,7 @@ def build_workflow_and_lora_context(
 
     lora_meta_map: dict[str, dict] = {}
     if comfy_client is not None and (preset_loras or extra_loras):
-        try:
-            mem = getattr(comfy_client, "_memory_cache", None)
-            if isinstance(mem, dict):
-                lora_meta_map = (mem.get("resources") or {}).get("lora_meta") or {}
-            elif hasattr(comfy_client, "_load_cache"):
-                disk = comfy_client._load_cache()
-                if isinstance(disk, dict):
-                    lora_meta_map = (disk.get("resources") or {}).get("lora_meta") or {}
-        except Exception:
-            lora_meta_map = {}
+        lora_meta_map = _get_cached_resources(comfy_client).get("lora_meta") or {}
 
     def _format_lora_line(prefix: str, item: dict[str, Any]) -> str:
         name = str(item.get("name") or "").strip()

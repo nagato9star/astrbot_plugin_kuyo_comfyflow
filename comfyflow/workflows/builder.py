@@ -25,8 +25,10 @@ from .slots import (
     apply_slots,
     detect_slots,
     looks_like_anima,
+    merge_slots,
     normalize_lora_strength,
     parse_lora,
+    read_current_values,
 )
 
 # 模板名 -> 文件名；查找顺序：插件数据目录 workflows/（custom）-> skill references 目录
@@ -177,6 +179,121 @@ class WorkflowBuilder:
                     "title": title or "",
                 }
         return list(out.values())
+
+    def describe_workflow(
+        self,
+        name: str,
+        *,
+        object_info: dict | None = None,
+        profile: dict | None = None,
+    ) -> dict[str, Any] | None:
+        """返回紧凑的工作流摘要（节点数、输出节点、槽位与当前默认参数），不倾倒原始 JSON。"""
+        try:
+            path = self.resolve_workflow_path(name)
+            wf = self._load(path)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(wf, dict):
+            return None
+
+        source = self.source_of(path) or "file"
+        detected = detect_slots(wf, object_info)
+        saved_slots = (profile or {}).get("slots") if isinstance(profile, dict) else None
+        slots = merge_slots(detected, saved_slots) if saved_slots else detected
+        drop_nodes = (
+            list((profile or {}).get("drop_nodes") or [])
+            if isinstance(profile, dict) and "drop_nodes" in profile
+            else (list(ANIMA_DROP_NODES) if looks_like_anima(wf) else [])
+        )
+
+        title = ""
+        class_types: set[str] = set()
+        output_nodes: list[str] = []
+        known_output_types = {
+            "SaveImage",
+            "PreviewImage",
+            "SaveAnimatedWEBP",
+            "SaveAnimatedPNG",
+            "SaveAudio",
+            "SaveVideo",
+            "VHS_VideoCombine",
+            "SaveImageWebsocket",
+        }
+        for nid, node in wf.items():
+            if not isinstance(node, dict):
+                continue
+            ct = str(node.get("class_type") or "").strip()
+            if ct:
+                class_types.add(ct)
+            meta = node.get("_meta") or {}
+            if not title and isinstance(meta, dict) and meta.get("title"):
+                title = str(meta["title"])
+            info = object_info.get(ct) if isinstance(object_info, dict) else None
+            if (isinstance(info, dict) and info.get("output_node") is True) or (
+                info is None and ct in known_output_types
+            ):
+                output_nodes.append(str(nid))
+
+        raw_values = read_current_values(wf, slots)
+        defaults: dict[str, Any] = {}
+        for key in (
+            "model",
+            "loras",
+            "width",
+            "height",
+            "aspect_ratio",
+            "megapixels",
+            "steps",
+            "cfg",
+            "sampler_name",
+            "scheduler",
+            "denoise",
+            "guidance",
+            "resolution",
+            "custom_size",
+        ):
+            val = raw_values.get(key)
+            if val not in (None, "", []):
+                defaults[key] = val
+        for text_key in ("artist", "quality", "negative", "trigger_words"):
+            val = str(raw_values.get(text_key) or "").strip()
+            if val:
+                defaults[text_key] = val if len(val) <= 120 else val[:120].rstrip() + "…"
+
+        return {
+            "name": name,
+            "source": source,
+            "node_count": len(wf),
+            "title": title,
+            "output_nodes": output_nodes,
+            "slots": slots,
+            "defaults": defaults,
+            "drop_nodes": drop_nodes,
+            "class_types": sorted(class_types),
+        }
+
+    def list_workflow_summaries(
+        self,
+        *,
+        object_info: dict | None = None,
+        profiles: Any = None,
+    ) -> list[dict[str, Any]]:
+        """列出所有本地模板的紧凑摘要（含槽位与默认值，不含原始节点 JSON）。"""
+        summaries: list[dict[str, Any]] = []
+        for row in self.list_templates():
+            name = str(row.get("name") or "")
+            if not name:
+                continue
+            profile = None
+            if profiles is not None and hasattr(profiles, "get"):
+                try:
+                    profile = profiles.get(name)
+                except Exception:
+                    profile = None
+            desc = self.describe_workflow(name, object_info=object_info, profile=profile)
+            if desc is not None:
+                summaries.append(desc)
+        return summaries
 
     @staticmethod
     def _write_json(path: Path, data: dict) -> None:

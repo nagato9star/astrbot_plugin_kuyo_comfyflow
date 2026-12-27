@@ -46,7 +46,17 @@ class StudioRuns:
         name = str(body.get("name") or "").strip()
         wf = validate_api_workflow(body.get("workflow"))
         ui = validate_ui_snapshot(body.get("ui_workflow"), wf)
-        prompt_id, error = await self.client.submit_prompt_detail(wf, ui_workflow=ui)
+        front = bool(body.get("front", body.get("priority", True)))
+        partial_targets = body.get("partial_execution_targets")
+        submit_kwargs: dict = {"ui_workflow": ui}
+        if front:
+            submit_kwargs["front"] = True
+        if isinstance(partial_targets, list) and partial_targets:
+            submit_kwargs["partial_execution_targets"] = [str(x) for x in partial_targets if x]
+        try:
+            prompt_id, error = await self.client.submit_prompt_detail(wf, **submit_kwargs)
+        except TypeError:
+            prompt_id, error = await self.client.submit_prompt_detail(wf, ui_workflow=ui)
         if error or not prompt_id:
             raise ValueError(error or "ComfyUI 未返回任务编号")
         self._track(prompt_id, {
@@ -151,7 +161,20 @@ class StudioRuns:
                 family=family_name,
             )
         apply_slots(wf, slots, values, drop_nodes=drop_nodes, family=family_name)
-        pid, err = await self.client.submit_prompt_detail(wf)
+        front = bool(body.get("front", body.get("priority", True)))
+        partial_targets = body.get("partial_execution_targets")
+        submit_kwargs: dict = {}
+        if front:
+            submit_kwargs["front"] = True
+        if isinstance(partial_targets, list) and partial_targets:
+            submit_kwargs["partial_execution_targets"] = [str(x) for x in partial_targets if x]
+        if submit_kwargs:
+            try:
+                pid, err = await self.client.submit_prompt_detail(wf, **submit_kwargs)
+            except TypeError:
+                pid, err = await self.client.submit_prompt_detail(wf)
+        else:
+            pid, err = await self.client.submit_prompt_detail(wf)
         if err or not pid:
             return {"ok": False, "error": err or "ComfyUI 未返回任务编号"}
         self._track(pid, {
@@ -168,7 +191,7 @@ class StudioRuns:
         })
         return {"ok": True, "prompt_id": pid, "wait_timeout": getattr(self.client, "timeout", 300)}
 
-    async def poll(self, pid: str) -> dict:
+    async def poll(self, pid: str, *, preview: bool = False) -> dict:
         if not pid:
             return {"ok": False, "error": "缺少 pid"}
         cache = self.shared.setdefault("web_result_cache", {})
@@ -178,13 +201,13 @@ class StudioRuns:
         try:
             async with holder["lock"]:
                 saved = cache.get(pid)
-                if not saved:
+                if not saved and not preview:
                     history = await asyncio.to_thread(self.store.history_get, pid) or {}
                     if history.get("local_path") and history.get("filename"):
                         local = Path(history["local_path"]).resolve()
                         if local.is_relative_to(self.output_dir.resolve()):
                             saved = {"path": str(local), "filename": history["filename"]}
-                if saved:
+                if saved and not preview:
                     try:
                         content = await asyncio.to_thread(Path(saved["path"]).read_bytes)
                         cache[pid] = saved
@@ -192,7 +215,7 @@ class StudioRuns:
                         return payload
                     except OSError:
                         cache.pop(pid, None)
-                result = await self._generate_result(pid)
+                result = await self._generate_result(pid, preview=preview)
                 path = result.pop("_local_path", None)
                 if path:
                     cache[pid] = {"path": path, "filename": result["filename"]}
@@ -207,21 +230,58 @@ class StudioRuns:
                 if not locks[old_pid]["users"]:
                     locks.pop(old_pid, None)
 
-    async def _generate_result(self, pid: str) -> dict:
+    def _progress_snapshot(self, pid: str) -> dict:
+        snap_fn = getattr(self.client, "get_execution_snapshot", None)
+        if callable(snap_fn):
+            try:
+                snap = snap_fn(pid)
+                if isinstance(snap, dict) and snap:
+                    return snap
+            except Exception:
+                pass
+        prog_fn = getattr(self.client, "execution_progress", None)
+        if callable(prog_fn):
+            try:
+                prog = prog_fn(pid)
+                if isinstance(prog, dict):
+                    return prog
+            except Exception:
+                pass
+        return {}
+
+    async def _generate_result(self, pid: str, *, preview: bool = False) -> dict:
         if hasattr(self.client, "wait_for_history"):
             entry, _ = await self.client.wait_for_history(pid, timeout=min(5.0, self.client.timeout))
         else:
             entry = await self.client.get_history_entry(pid)
         if entry is None:
-            progress = self.client.execution_progress(pid) if hasattr(self.client, "execution_progress") else {}
-            return {"ok": True, "done": False, "progress": progress}
+            progress = self._progress_snapshot(pid)
+            payload: dict = {"ok": True, "done": False, "progress": progress}
+            if preview and hasattr(self.client, "get_execution_preview"):
+                try:
+                    live_prev = self.client.get_execution_preview(pid)
+                    if live_prev and live_prev[0]:
+                        prev_bytes, prev_meta = live_prev
+                        payload["preview_data_url"] = (
+                            f"data:{image_media_type(prev_bytes, 'preview.webp')};base64,"
+                            + base64.b64encode(prev_bytes).decode("ascii")
+                        )
+                        if prev_meta:
+                            payload["preview_meta"] = prev_meta
+                except Exception:
+                    pass
+            return payload
         st = entry.get("status") or {}
         if st.get("status_str") == "error":
             pending_runs = self.shared.get("web_pending_runs") or {}
             pending_runs.pop(pid, None)
-            return {"ok": True, "done": True, "error": execution_error_message(st)}
+            snap = self._progress_snapshot(pid)
+            err_payload: dict = {"ok": True, "done": True, "error": execution_error_message(st)}
+            if snap.get("failure_kind"):
+                err_payload["failure_kind"] = snap["failure_kind"]
+            return err_payload
         if st.get("completed") is False:
-            return {"ok": True, "done": False}
+            return {"ok": True, "done": False, "progress": self._progress_snapshot(pid)}
         images = []
         for node_out in (entry.get("outputs") or {}).values():
             images.extend(node_out.get("images") or [])
@@ -232,6 +292,20 @@ class StudioRuns:
                 return {"ok": True, "done": True, "message": "执行完成，无图片输出"}
             return {"ok": True, "done": True, "error": "执行完成但无输出图片"}
         img = next((item for item in images if item.get("type", "output") == "output"), images[-1])
+        preview_spec = "webp;75" if preview else None
+        if preview_spec:
+            try:
+                preview_content = await self.client.download_image(
+                    img["filename"],
+                    img.get("subfolder", ""),
+                    preview=preview_spec,
+                    image_type=img.get("type", "output"),
+                )
+            except TypeError:
+                preview_content = None
+            if preview_content:
+                img_result = await asyncio.to_thread(self._image_result, img["filename"], preview_content)
+                return {**img_result, "is_preview": True}
         content = await self.client.download_image(
             img["filename"], img.get("subfolder", ""), image_type=img.get("type", "output")
         )

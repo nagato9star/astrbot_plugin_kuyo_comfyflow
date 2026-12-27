@@ -153,7 +153,7 @@ def _near_name_score(query: str, name: str) -> float:
 def filename_matches(
     names: list[str], query: str, *, include_near: bool = True
 ) -> list[tuple[str, str, float]]:
-    """Rank exact, normalized-substring, then optional approximate filename hits."""
+    """Rank exact, normalized-substring, multi-token/alias, then optional approximate hits."""
     names = sorted(set(names), key=str.casefold)
     exact = exact_matches(names, query)
     if exact:
@@ -174,6 +174,35 @@ def filename_matches(
         return [(name, "name", 1.0) for name in sorted(
             contained, key=lambda item: (len(_name_key(item)), item.casefold())
         )]
+    # Multi-token AND + bilingual alias matching across path segments & CamelCase tokens
+    from .search_index import expand_query_tokens, tokenize
+
+    query_groups = expand_query_tokens(basename if (directory and basename) else query)
+    if query_groups:
+        token_hits: list[tuple[str, float]] = []
+        for name in names:
+            doc_tokens = set(tokenize(name))
+            doc_raw = _resource_path(name)
+            matched = 0
+            direct_bonus = 0.0
+            for _, variants in query_groups:
+                hit_variant = False
+                for idx, variant in enumerate(variants):
+                    if variant in doc_tokens or (len(variant) >= 2 and any(t.startswith(variant) for t in doc_tokens)):
+                        hit_variant = True
+                        direct_bonus += 1.0 if idx == 0 else 0.9
+                        break
+                    if len(variant) >= 2 and variant in doc_raw:
+                        hit_variant = True
+                        direct_bonus += 0.8 if idx == 0 else 0.72
+                        break
+                if hit_variant:
+                    matched += 1
+            if matched == len(query_groups):
+                token_hits.append((name, min(0.99, 0.88 + 0.1 * (direct_bonus / len(query_groups)))))
+        if token_hits:
+            token_hits.sort(key=lambda item: (-item[1], len(_name_key(item[0])), item[0].casefold()))
+            return [(name, "name", round(score, 3)) for name, score in token_hits]
     if not include_near:
         return []
     if directory and basename:
@@ -182,6 +211,35 @@ def filename_matches(
             if (score := _near_name_score(normalized_query, name)) >= 0.82]
     near.sort(key=lambda item: (-item[1], item[0].casefold()))
     return [(name, "near", score) for name, score in near[:20]]
+
+
+def match_lora_resources(
+    names: list[str],
+    metadata: dict[str, dict],
+    query: str,
+    *,
+    limit: int = 8,
+    family: str = "",
+    rules=None,
+    include_unknown: bool = False,
+) -> list[str]:
+    """Match LoRAs across filename, triggers, training hints, categories, tags & notes."""
+    from .search_index import search_loras
+
+    result = search_loras(
+        names,
+        query,
+        model_family=family or None,
+        include_unknown=include_unknown or not family,
+        rules=rules,
+        metadata=metadata,
+        limit=max(1, int(limit or 8)),
+    )
+    return [
+        item["name"]
+        for item in result["items"]
+        if item.get("match") != "near"
+    ]
 
 
 def page_number(value, default=0, maximum=100000) -> int:

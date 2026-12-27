@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 
-from ..clients.comfyui import execution_error_message
+from ..clients.comfyui import ComfyUIClient, execution_error_message
 from ..storage.images import save_image
 from .receipts import INTERNAL_ID_NOTICE, hide_task_ids, task_reference
 from .notices import completion_prompt, completion_summary, fallback_notice
@@ -26,6 +26,76 @@ if TYPE_CHECKING:
 
 ACTIVE = {"queued", "submitting", "running", "downloading"}
 TERMINAL = {"completed", "failed", "cancelled", "uncertain"}
+_WS_ACTIVE_STATES = {"running", "executing", "progress", "started", "execution_start", "progress_state"}
+_WS_IDLE_RECONCILE_SECONDS = 45.0
+
+
+def _classify_failure_kind(error_text: str, snapshot: dict | None = None) -> str | None:
+    if isinstance(snapshot, dict) and snapshot.get("failure_kind"):
+        return str(snapshot["failure_kind"])
+    text = str(error_text or "").casefold()
+    if not text:
+        return None
+    if any(tok in text for tok in ("out of memory", "outofmemoryerror", "cuda error: out of memory", "mps backend out of memory", "oom")):
+        return "OOM_ERROR"
+    if any(tok in text for tok in ("filenotfounderror", "no such file", "not found", "missing")):
+        return "MISSING_FILE"
+    if any(tok in text for tok in ("size mismatch", "shape mismatch", "must match the size of tensor", "dimension")):
+        return "SHAPE_MISMATCH"
+    return "EXECUTION_ERROR"
+
+
+def _extract_history_timing(
+    entry: dict | None,
+    *,
+    submitted_at: float | None = None,
+    snapshot: dict | None = None,
+) -> tuple[int | None, int | None]:
+    """Extract (queue_wait_ms, duration_ms) from ComfyUI history messages or WS snapshot."""
+    start_ms: float | None = None
+    end_ms: float | None = None
+    create_ms: float | None = None
+    if isinstance(entry, dict):
+        prompt = entry.get("prompt")
+        if isinstance(prompt, list) and len(prompt) >= 4 and isinstance(prompt[3], dict):
+            raw_create = prompt[3].get("create_time")
+            if isinstance(raw_create, (int, float)) and raw_create > 0:
+                create_ms = float(raw_create) if raw_create > 1e11 else float(raw_create) * 1000.0
+        status = entry.get("status")
+        messages = status.get("messages") if isinstance(status, dict) else None
+        if isinstance(messages, list):
+            for item in messages:
+                if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], dict):
+                    kind, data = str(item[0] or ""), item[1]
+                elif isinstance(item, dict):
+                    kind = str(item.get("type") or item.get("event") or "")
+                    data = item.get("data") if isinstance(item.get("data"), dict) else item
+                else:
+                    continue
+                ts = data.get("timestamp")
+                if not isinstance(ts, (int, float)) or ts <= 0:
+                    continue
+                ts_ms = float(ts) if ts > 1e11 else float(ts) * 1000.0
+                if kind == "execution_start" and start_ms is None:
+                    start_ms = ts_ms
+                elif kind in {"execution_success", "execution_error", "execution_interrupted"}:
+                    end_ms = ts_ms
+
+    duration_ms: int | None = None
+    if start_ms is not None and end_ms is not None and end_ms >= start_ms:
+        duration_ms = int(round(end_ms - start_ms))
+    elif isinstance(snapshot, dict) and isinstance(snapshot.get("duration_ms"), (int, float)):
+        duration_ms = max(0, int(round(float(snapshot["duration_ms"]))))
+
+    queue_wait_ms: int | None = None
+    if start_ms is not None:
+        if create_ms is not None and start_ms >= create_ms:
+            queue_wait_ms = int(round(start_ms - create_ms))
+        elif submitted_at is not None:
+            sub_ms = submitted_at * 1000.0
+            if start_ms >= sub_ms and (start_ms - sub_ms) < 86_400_000:
+                queue_wait_ms = int(round(start_ms - sub_ms))
+    return queue_wait_ms, duration_ms
 LABELS = {
     "queued": "排队中",
     "submitting": "提交中",
@@ -366,8 +436,198 @@ class GenerationQueue:
             )
         return job if job and job["umo"] == umo else None
 
+    def _live_progress(self, prompt_id: str) -> dict[str, Any]:
+        """Fetch normalized live WS execution progress for a prompt_id, never raising."""
+        if not prompt_id or self.client is None:
+            return {}
+        raw: Any = None
+        snap_fn = getattr(self.client, "get_execution_snapshot", None)
+        if callable(snap_fn):
+            try:
+                raw = snap_fn(prompt_id)
+            except Exception:
+                raw = None
+        if not isinstance(raw, dict) or not raw:
+            prog_fn = getattr(self.client, "execution_progress", None)
+            if callable(prog_fn):
+                try:
+                    raw = prog_fn(prompt_id)
+                except Exception:
+                    raw = None
+        if not isinstance(raw, dict) or not raw:
+            return {}
+
+        step = raw.get("step") if raw.get("step") is not None else raw.get("value")
+        maximum = raw.get("max")
+        percent = raw.get("percent")
+        if percent is None and isinstance(step, (int, float)) and isinstance(maximum, (int, float)) and maximum > 0:
+            percent = max(0, min(100, int(round(float(step) / float(maximum) * 100))))
+
+        out: dict[str, Any] = {}
+        state = raw.get("state") or raw.get("event")
+        if state:
+            out["state"] = str(state)
+        for key in (
+            "node",
+            "display_node",
+            "node_type",
+            "cached_nodes",
+            "started_at",
+            "finished_at",
+            "duration_ms",
+            "failure_kind",
+            "retryable",
+            "has_preview",
+            "nodes_progress",
+            "updated_at",
+            "last_event_at",
+        ):
+            val = raw.get(key)
+            if val not in (None, "", [], {}):
+                out[key] = val
+        if step is not None:
+            out["step"] = step
+        if maximum is not None:
+            out["max"] = maximum
+        if percent is not None:
+            out["percent"] = percent
+        return out
+
+    @staticmethod
+    def _format_progress_line(progress: dict[str, Any]) -> str:
+        if not progress:
+            return ""
+        label = str(
+            progress.get("node_type")
+            or progress.get("display_node")
+            or (f"节点 {progress['node']}" if progress.get("node") else "")
+        ).strip()
+        step = progress.get("step")
+        maximum = progress.get("max")
+        percent = progress.get("percent")
+        parts: list[str] = []
+        if label:
+            parts.append(label)
+        if step is not None and maximum is not None:
+            parts.append(f"{step}/{maximum}")
+        if percent is not None:
+            parts.append(f"({percent}%)")
+        if not parts:
+            return ""
+        return "进度：" + " ".join(parts)
+
+    def _format_job_structured(self, job: dict) -> dict[str, Any]:
+        pid = str(job.get("prompt_id") or "")
+        live = self._live_progress(pid) if pid else {}
+        history = job.get("history") or {}
+        progress_payload: dict[str, Any] | None = None
+        if live and job["state"] in ACTIVE:
+            progress_payload = {
+                k: live[k]
+                for k in (
+                    "state",
+                    "node",
+                    "display_node",
+                    "node_type",
+                    "step",
+                    "max",
+                    "percent",
+                    "cached_nodes",
+                    "has_preview",
+                    "nodes_progress",
+                )
+                if k in live
+            } or None
+
+        queue_wait_ms = job.get("queue_wait_ms")
+        if queue_wait_ms is None and live.get("started_at") and job.get("submitted_at"):
+            raw_started = float(live["started_at"])
+            started_ms = raw_started if raw_started > 1e11 else raw_started * 1000.0
+            raw_sub = float(job["submitted_at"])
+            sub_ms = raw_sub if raw_sub > 1e11 else raw_sub * 1000.0
+            diff = int(round(started_ms - sub_ms))
+            if 0 <= diff < 86_400_000:
+                queue_wait_ms = diff
+        duration_ms = job.get("duration_ms")
+        if duration_ms is None and live.get("duration_ms") is not None:
+            duration_ms = live["duration_ms"]
+        failure_kind = job.get("failure_kind") or live.get("failure_kind")
+
+        row: dict[str, Any] = {
+            "task_id": job["id"],
+            "prompt_id": pid,
+            "state": job["state"],
+            "state_label": LABELS.get(job["state"], job["state"]),
+            "delivery_state": job.get("delivery_state", "pending"),
+            "entry": history.get("entry") or "",
+            "family": history.get("family") or "",
+            "recipe": history.get("recipe") or "",
+            "workflow": history.get("workflow") or "",
+            "prompt": history.get("prompt") or "",
+            "created_at": job.get("created_at"),
+            "updated_at": job.get("updated_at"),
+            "images_count": len(job.get("paths") or []),
+            "images_sent": int(job.get("images_sent") or 0),
+            "paths": list(job.get("paths") or []),
+        }
+        if progress_payload:
+            row["progress"] = progress_payload
+        if queue_wait_ms is not None:
+            row["queue_wait_ms"] = queue_wait_ms
+        if duration_ms is not None:
+            row["duration_ms"] = duration_ms
+        if failure_kind:
+            row["failure_kind"] = failure_kind
+        for key in ("error", "note", "delivery_error", "history_error"):
+            if job.get(key):
+                row[key] = job[key]
+        return row
+
+    def describe_job_structured(
+        self, task_id: str | None = None, session_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return structured job status enriched with live WS execution progress."""
+        identifier = str(task_id or "").strip()
+        umo = str(session_id or "").strip()
+        if umo:
+            job = self.find(identifier, umo)
+        elif identifier:
+            job = self.jobs.get(identifier.upper()) or next(
+                (item for item in self.jobs.values() if item.get("prompt_id") == identifier),
+                None,
+            )
+        else:
+            job = next(reversed(self.jobs.values()), None) if self.jobs else None
+        if job is None:
+            return None
+        return self._format_job_structured(job)
+
+    def describe_queue_structured(self, session_id: str | None = None) -> dict[str, Any]:
+        """Return structured active queue summary for a session (or globally)."""
+        umo = str(session_id or "").strip()
+        jobs = [
+            job
+            for job in self.jobs.values()
+            if (not umo or job["umo"] == umo)
+            and (
+                job["state"] in ACTIVE
+                or job.get("delivery_state") in {"pending", "sending"}
+            )
+        ]
+        return {
+            "session_id": umo,
+            "active_count": len(jobs),
+            "max_pending": self.max_pending,
+            "concurrency": self.concurrency,
+            "jobs": [self._format_job_structured(job) for job in jobs],
+        }
+
     def describe(self, job: dict, *, include_ids: bool = True, include_notice: bool = True) -> str:
         result = f"任务：{LABELS.get(job['state'], job['state'])}"
+        if job["state"] in ACTIVE and job.get("prompt_id"):
+            progress_line = self._format_progress_line(self._live_progress(job["prompt_id"]))
+            if progress_line:
+                result += "\n" + progress_line
         if include_ids:
             result += "\n" + task_reference(job, include_notice=include_notice)
         if job.get("paths"):
@@ -419,39 +679,99 @@ class GenerationQueue:
             if job["state"] == "cancelled":
                 self._schedule_delivery(job)
             else:
-                queue = await self.client.get_queue()
-                if queue is None:
-                    await self._update(job, cancel_requested=False)
-                    return "取消请求失败：无法确认 ComfyUI 队列，任务仍在跟踪中。"
-                pending = [
-                    str(item[1])
-                    for item in queue.get("queue_pending", [])
-                    if isinstance(item, (tuple, list)) and len(item) > 1
-                ]
-                running = [
-                    str(item[1])
-                    for item in queue.get("queue_running", [])
-                    if isinstance(item, (tuple, list)) and len(item) > 1
-                ]
-                if job["prompt_id"] in pending:
-                    if not await self.client.delete_queue_items([job["prompt_id"]]):
-                        await self._update(job, cancel_requested=False)
-                        return "移除排队任务失败，任务仍在跟踪中。"
-                    await self._update(
-                        job,
-                        state="cancelled",
-                        error="任务已从 ComfyUI 待执行队列移除。",
+                cancel_fn = getattr(self.client, "cancel_job", None)
+                client_cls = type(self.client)
+                # Preserve legacy mock subclasses of ComfyUIClient that only override
+                # get_queue/delete_queue_items/interrupt without implementing cancel_job.
+                use_cancel_job = callable(cancel_fn) and (
+                    getattr(client_cls, "cancel_job", None)
+                    is not getattr(ComfyUIClient, "cancel_job", None)
+                    or (
+                        getattr(client_cls, "get_queue", None)
+                        is getattr(ComfyUIClient, "get_queue", None)
+                        and getattr(client_cls, "delete_queue_items", None)
+                        is getattr(ComfyUIClient, "delete_queue_items", None)
                     )
-                    if hasattr(self.client, "wake_prompt"):
-                        self.client.wake_prompt(job["prompt_id"])
-                    self._schedule_delivery(job)
-                elif job["prompt_id"] in running:
-                    if not await self.client.interrupt(prompt_id=job["prompt_id"]):
+                )
+                if use_cancel_job:
+                    try:
+                        res = await cancel_fn(job["prompt_id"])
+                    except Exception:
+                        res = None
+                    if isinstance(res, dict):
+                        ok = bool(res.get("ok") or res.get("cancelled"))
+                        removed_state = str(
+                            res.get("method")
+                            or res.get("removed_from")
+                            or res.get("state")
+                            or res.get("action")
+                            or ""
+                        ).casefold()
+                        if not ok:
+                            await self._update(job, cancel_requested=False)
+                            if removed_state in {"not_active", "not_found", "finished", "completed", "missing"}:
+                                return "任务已离开 ComfyUI 队列，后台正在确认结果；未发出中断请求。"
+                            return str(
+                                res.get("error") or "取消请求失败，任务仍在跟踪中。"
+                            )
+                        if removed_state in {
+                            "queue_delete",
+                            "api_jobs_cancel",
+                            "pending",
+                            "queue",
+                            "queued",
+                            "jobs",
+                            "deleted",
+                            "cancelled",
+                        }:
+                            await self._update(
+                                job,
+                                state="cancelled",
+                                error="任务已从 ComfyUI 队列移除。",
+                            )
+                            if hasattr(self.client, "wake_prompt"):
+                                self.client.wake_prompt(job["prompt_id"])
+                            self._schedule_delivery(job)
+                    elif res is True:
+                        if hasattr(self.client, "wake_prompt"):
+                            self.client.wake_prompt(job["prompt_id"])
+                    else:
                         await self._update(job, cancel_requested=False)
                         return "取消请求失败，任务仍在跟踪中。"
                 else:
-                    await self._update(job, cancel_requested=False)
-                    return "任务已离开 ComfyUI 队列，后台正在确认结果；未发出中断请求。"
+                    queue = await self.client.get_queue()
+                    if queue is None:
+                        await self._update(job, cancel_requested=False)
+                        return "取消请求失败：无法确认 ComfyUI 队列，任务仍在跟踪中。"
+                    pending = [
+                        str(item[1])
+                        for item in queue.get("queue_pending", [])
+                        if isinstance(item, (tuple, list)) and len(item) > 1
+                    ]
+                    running = [
+                        str(item[1])
+                        for item in queue.get("queue_running", [])
+                        if isinstance(item, (tuple, list)) and len(item) > 1
+                    ]
+                    if job["prompt_id"] in pending:
+                        if not await self.client.delete_queue_items([job["prompt_id"]]):
+                            await self._update(job, cancel_requested=False)
+                            return "移除排队任务失败，任务仍在跟踪中。"
+                        await self._update(
+                            job,
+                            state="cancelled",
+                            error="任务已从 ComfyUI 待执行队列移除。",
+                        )
+                        if hasattr(self.client, "wake_prompt"):
+                            self.client.wake_prompt(job["prompt_id"])
+                        self._schedule_delivery(job)
+                    elif job["prompt_id"] in running:
+                        if not await self.client.interrupt(prompt_id=job["prompt_id"]):
+                            await self._update(job, cancel_requested=False)
+                            return "取消请求失败，任务仍在跟踪中。"
+                    else:
+                        await self._update(job, cancel_requested=False)
+                        return "任务已离开 ComfyUI 队列，后台正在确认结果；未发出中断请求。"
             return f"已请求取消任务 {job['id']}。" if include_ids else "已请求取消任务。"
         # Queue jobs never hold another LLM tool invocation open.
         return self.describe(job, include_ids=include_ids)
@@ -498,7 +818,25 @@ class GenerationQueue:
                     return
                 job.update(state="submitting", updated_at=time.time())
                 await self._persist()
-            pid, error = await self.client.submit_prompt_detail(job["workflow"])
+            history_meta = job.get("history") or {}
+            submit_kwargs: dict[str, Any] = {}
+            if history_meta.get("front"):
+                submit_kwargs["front"] = True
+            partial_targets = history_meta.get("partial_execution_targets")
+            if isinstance(partial_targets, list) and partial_targets:
+                submit_kwargs["partial_execution_targets"] = [str(x) for x in partial_targets if x]
+            if submit_kwargs:
+                try:
+                    params = inspect.signature(self.client.submit_prompt_detail).parameters
+                    filtered = {
+                        k: v for k, v in submit_kwargs.items()
+                        if k in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    }
+                    pid, error = await self.client.submit_prompt_detail(job["workflow"], **filtered)
+                except (TypeError, ValueError):
+                    pid, error = await self.client.submit_prompt_detail(job["workflow"])
+            else:
+                pid, error = await self.client.submit_prompt_detail(job["workflow"])
             if not pid or error:
                 await self._update(
                     job,
@@ -506,7 +844,7 @@ class GenerationQueue:
                     error=error or "ComfyUI 未返回任务编号。",
                 )
                 return
-            await self._update(job, prompt_id=pid, state="running")
+            await self._update(job, prompt_id=pid, state="running", submitted_at=time.time())
             self.shared.setdefault("last_prompt_ids", {})[job["umo"]] = pid
         pid = job["prompt_id"]
         if job["state"] != "downloading":
@@ -530,6 +868,31 @@ class GenerationQueue:
                 if entry is None:
                     if error and not error.startswith("等待超时"):
                         raise RuntimeError(error)
+                    events = getattr(self.client, "_events", None)
+                    ws_connected = bool(
+                        events is not None
+                        and (
+                            getattr(events, "is_connected", False)
+                            or getattr(events, "connected", False)
+                        )
+                    )
+                    live = self._live_progress(pid) if ws_connected else {}
+                    # Prefer per-prompt updated_at/last_event_at so unrelated global events
+                    # (such as crystools.monitor heartbeats) cannot mask a stalled prompt.
+                    last_ev_ts = live.get("updated_at")
+                    if last_ev_ts is None:
+                        last_ev_ts = live.get("last_event_at")
+                    ws_recently_active = bool(
+                        ws_connected
+                        and str(live.get("state") or "").casefold() in _WS_ACTIVE_STATES
+                        and isinstance(last_ev_ts, (int, float))
+                        and (time.monotonic() - float(last_ev_ts)) < _WS_IDLE_RECONCILE_SECONDS
+                    )
+                    if ws_recently_active:
+                        # WS is connected and actively streaming progress for this prompt;
+                        # skip redundant GET /queue polling while preserving stall recovery on idle/disconnect.
+                        missing_checks = 0
+                        continue
                     try:
                         backend_queue = await asyncio.wait_for(
                             self.client.get_queue(), self.client.request_timeout
@@ -573,14 +936,29 @@ class GenerationQueue:
                             )
                 if entry is not None:
                     status = entry.get("status") or {}
+                    live_snap = self._live_progress(pid)
+                    queue_wait_ms, duration_ms = _extract_history_timing(
+                        entry,
+                        submitted_at=job.get("submitted_at"),
+                        snapshot=live_snap,
+                    )
+                    timing_updates: dict[str, Any] = {}
+                    if queue_wait_ms is not None:
+                        timing_updates["queue_wait_ms"] = queue_wait_ms
+                    if duration_ms is not None:
+                        timing_updates["duration_ms"] = duration_ms
                     if status.get("status_str") == "error":
-                        await self._update(
-                            job,
-                            state="cancelled"
-                            if job.get("cancel_requested")
-                            else "failed",
-                            error=execution_error_message(status, "详见 ComfyUI 日志"),
-                        )
+                        err_msg = execution_error_message(status, "详见 ComfyUI 日志")
+                        err_updates: dict[str, Any] = {
+                            **timing_updates,
+                            "state": "cancelled" if job.get("cancel_requested") else "failed",
+                            "error": err_msg,
+                        }
+                        if not job.get("cancel_requested"):
+                            failure_kind = _classify_failure_kind(err_msg, live_snap)
+                            if failure_kind:
+                                err_updates["failure_kind"] = failure_kind
+                        await self._update(job, **err_updates)
                         return
                     if status.get("completed") is False:
                         await asyncio.sleep(1)
@@ -595,11 +973,18 @@ class GenerationQueue:
                     ]
                     if not images:
                         await self._update(
-                            job, state="failed", error="工作流完成，但没有输出图片。"
+                            job,
+                            state="failed",
+                            error="工作流完成，但没有输出图片。",
+                            failure_kind="EMPTY_OUTPUT",
+                            **timing_updates,
                         )
                         return
                     await self._update(
-                        job, state="downloading", images=finals or images
+                        job,
+                        state="downloading",
+                        images=finals or images,
+                        **timing_updates,
                     )
                     break
                 # 后端仍在排队、执行或暂时不可达时，继续跟踪原任务。
@@ -650,6 +1035,10 @@ class GenerationQueue:
             "local_path": job["paths"][0],
             "local_paths": job["paths"],
         }
+        if job.get("queue_wait_ms") is not None:
+            history["queue_wait_ms"] = job["queue_wait_ms"]
+        if job.get("duration_ms") is not None:
+            history["duration_ms"] = job["duration_ms"]
         await asyncio.to_thread(self.store.save_history, history)
         if job.get("saved_recipe"):
             try:

@@ -1,9 +1,12 @@
-"""ComfyUI HTTP 客户端：异步请求 + 模型/LoRA/CLIP 清单自动同步缓存.
+"""ComfyUI 高层客户端：委托 Transport / CapabilityDetector / ExecutionEvents 并维护资源缓存。
 
-2026-08-11 v2.0.0 重构：
-- 改用 httpx.AsyncClient，全部异步，避免阻塞 AstrBot 事件循环
-- 资源清单（UNET/LoRA/CLIP）自动同步并缓存到插件数据目录，离线回退缓存
-- 端点/端口/超时由外部（配置）注入，不再写死
+2026-12-27 Layer 1 重构：
+- HTTP 传输、重试与结构化 400 校验错误下沉至 ComfyTransport (transport.py)
+- /features、/extensions、/models 与懒惰 404 能力探测下沉至 CapabilityDetector (capabilities.py)
+- 全协议 WebSocket（progress_state / executed / feature_flags / 二进制预览帧 / crystools）由 ExecutionEvents (events.py) 承载
+- 全面支持单节点 /object_info/{node_class}、/api/jobs、/api/userdata、/api/workflow_templates、
+  /api/node_replacements、/upload/mask、/view?preview=...&channel=...、rgthree 回退与 Civitai 哈希精确查询
+- 保持所有既有公开方法与测试契约 100% 向后兼容
 """
 
 from __future__ import annotations
@@ -15,14 +18,13 @@ import mimetypes
 import struct
 import time
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import quote
 
 import httpx
 
 from astrbot.api import logger
 from ..resources.catalog import infer_family
-from ..resources.model_inventory import model_names, model_metadata, node_resource_snapshot
 from ..resources.lora_metadata import (
     MODEL_EXTS,
     civitai_item_metadata,
@@ -31,31 +33,56 @@ from ..resources.lora_metadata import (
     lora_key_variants,
     normalize_lora_metadata,
 )
-
-# ZeroTier 虚拟局域网偶尔抽风（瞬时丢包/路径切换），这类连接级异常可安全重试：
-# - ConnectError/ConnectTimeout：TCP 连接未建立，请求肯定没发出去，重试无副作用
-# - ReadTimeout：GET 幂等可重试；但 POST /prompt 例外（响应丢了不代表服务端没收到，
-#   重试可能重复提交出双图），提交只对"连接未建立"类异常重试
-RETRYABLE_EXC: tuple[type[Exception], ...] = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.ReadTimeout,
+from ..resources.model_inventory import model_metadata, model_names, node_resource_snapshot
+from .capabilities import CapabilityDetector
+from .transport import (
+    RETRYABLE_EXC,
+    RETRY_ATTEMPTS,
+    RETRY_BACKOFF,
+    SUBMIT_RETRYABLE_EXC,
+    ComfyTransport,
+    ComfyTransportError,
+    PromptValidationError,
+    SubmitUncertainError,
 )
-SUBMIT_RETRYABLE_EXC: tuple[type[Exception], ...] = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-)
-# 重试次数与退避（秒）：attempts 次尝试，间隔 backoff * 2^i
-RETRY_ATTEMPTS = 3
-RETRY_BACKOFF = 0.8
-
 
 # /models 使用注册分类名。旧版 ComfyUI 使用 unet 与 clip。
 _LEGACY_MODEL_FOLDERS = {"unet": "diffusion_models", "clip": "text_encoders"}
 
-
 LORA_MANAGER_NEGATIVE_RETRY_SECONDS = 60.0
 CIVITAI_LORA_CACHE_SECONDS = 24 * 60 * 60
+CACHE_SCHEMA_VERSION = 6
+
+DEFAULT_SAMPLERS: tuple[str, ...] = (
+    "euler",
+    "euler_ancestral",
+    "heun",
+    "dpm_2",
+    "dpm_2_ancestral",
+    "lms",
+    "dpm_fast",
+    "dpm_adaptive",
+    "dpmpp_2s_ancestral",
+    "dpmpp_sde",
+    "dpmpp_2m",
+    "dpmpp_2m_sde",
+    "dpmpp_3m_sde",
+    "ddim",
+    "uni_pc",
+    "res_multistep",
+    "er_sde",
+)
+DEFAULT_SCHEDULERS: tuple[str, ...] = (
+    "normal",
+    "karras",
+    "exponential",
+    "sgm_uniform",
+    "simple",
+    "ddim_uniform",
+    "beta",
+    "linear_quadratic",
+    "kl_optimal",
+)
 
 
 def safe_output_path(output_dir: Path, filename: str) -> Path:
@@ -146,6 +173,89 @@ def image_dimensions(content: bytes) -> tuple[int, int] | None:
     return None
 
 
+def extract_combo_options(spec: Any) -> list[Any]:
+    """从 /object_info 输入规格中提取枚举选项，同时兼容旧版 [[...], {...}] 与 V3 ['COMBO', {'options': [...]}]。"""
+    if not isinstance(spec, (list, tuple)) or not spec:
+        return []
+    first = spec[0]
+    if isinstance(first, list):
+        return list(first)
+    if first == "COMBO" and len(spec) >= 2 and isinstance(spec[1], dict):
+        opts = spec[1].get("options")
+        if isinstance(opts, list):
+            return list(opts)
+    return []
+
+
+def extract_history_outputs(outputs: Any) -> dict[str, list[Any]]:
+    """统一提取历史输出中的 images / gifs / videos / audio / text。"""
+    result: dict[str, list[Any]] = {
+        "images": [],
+        "gifs": [],
+        "videos": [],
+        "audio": [],
+        "text": [],
+    }
+    if not isinstance(outputs, dict):
+        return result
+    for node_id, node_out in outputs.items():
+        if not isinstance(node_out, dict):
+            continue
+        for media_key in ("images", "gifs", "videos", "audio"):
+            items = node_out.get(media_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("filename"):
+                        result[media_key].append({"node_id": str(node_id), **item})
+        texts = node_out.get("text")
+        if isinstance(texts, list):
+            for text_item in texts:
+                if isinstance(text_item, str) and text_item.strip():
+                    result["text"].append({"node_id": str(node_id), "text": text_item})
+        elif isinstance(texts, str) and texts.strip():
+            result["text"].append({"node_id": str(node_id), "text": texts})
+    return result
+
+
+def extract_history_timing(status: Any) -> dict[str, Any]:
+    """从 ComfyUI history status.messages 中提取执行起止时间、耗时与缓存命中节点。"""
+    out: dict[str, Any] = {
+        "started_at": None,
+        "finished_at": None,
+        "duration_ms": None,
+        "cached_nodes": [],
+    }
+    if not isinstance(status, dict):
+        return out
+    messages = status.get("messages")
+    if not isinstance(messages, list):
+        return out
+    cached: list[str] = []
+    for item in messages:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        event = str(item[0] or "")
+        data = item[1] if isinstance(item[1], dict) else {}
+        ts = data.get("timestamp")
+        if event == "execution_start" and isinstance(ts, (int, float)):
+            out["started_at"] = int(ts)
+        elif event in {"execution_success", "execution_error", "execution_interrupted"} and isinstance(ts, (int, float)):
+            out["finished_at"] = int(ts)
+        elif event == "execution_cached" and isinstance(data.get("nodes"), list):
+            for nid in data["nodes"]:
+                s_nid = str(nid)
+                if s_nid not in cached:
+                    cached.append(s_nid)
+    out["cached_nodes"] = cached
+    if (
+        isinstance(out["started_at"], int)
+        and isinstance(out["finished_at"], int)
+        and out["finished_at"] >= out["started_at"]
+    ):
+        out["duration_ms"] = out["finished_at"] - out["started_at"]
+    return out
+
+
 def execution_error_message(status: Any, fallback: str = "执行出错") -> str:
     """从 ComfyUI ExecutionStatus.messages 提取节点级错误或中断原因。"""
     if not isinstance(status, dict):
@@ -193,8 +303,66 @@ def execution_error_message(status: Any, fallback: str = "执行出错") -> str:
     return legacy or plain_message or fallback
 
 
+def _civitai_version_to_metadata(version: dict[str, Any]) -> dict[str, Any]:
+    """将 Civitai /api/v1/model-versions/by-hash/{hash} 响应转为统一元数据格式。"""
+    model = version.get("model")
+    model = model if isinstance(model, dict) else {}
+    return {
+        "_source": "civitai_hash",
+        "model_name": model.get("name") or version.get("name") or "",
+        "base_model": version.get("baseModel") or "",
+        "modelDescription": model.get("description") or version.get("description") or "",
+        "tags": model.get("tags") or [],
+        "civitai": {
+            "type": model.get("type") or "",
+            "baseModel": version.get("baseModel") or "",
+            "trainedWords": version.get("trainedWords") or [],
+            "description": version.get("description") or "",
+            "model": model,
+        },
+    }
+
+
+def _normalize_rgthree_lora_info(data: dict[str, Any]) -> dict[str, Any]:
+    """解析 rgthree /rgthree/api/loras/info 响应，提取触发词、推荐权重与说明。"""
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get("data") if isinstance(data.get("data"), dict) else data
+    if not isinstance(raw, dict):
+        return {}
+    triggers: list[str] = []
+    for key in ("trainedWords", "trained_words", "trigger_words"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict) and item.get("word"):
+                    triggers.append(str(item["word"]).strip())
+                elif isinstance(item, str) and item.strip():
+                    triggers.append(item.strip())
+        elif isinstance(val, str) and val.strip():
+            triggers.extend(t.strip() for t in val.split(",") if t.strip())
+    usage_tips: dict[str, Any] = {}
+    for wkey in ("strengthMin", "strengthMax", "strength", "recommended_weight"):
+        if raw.get(wkey) is not None:
+            usage_tips[wkey] = raw[wkey]
+    out: dict[str, Any] = {"_source": "rgthree"}
+    if triggers:
+        out["trainedWords"] = list(dict.fromkeys(triggers))
+    if raw.get("baseModel") or raw.get("base_model"):
+        out["base_model"] = raw.get("baseModel") or raw.get("base_model")
+    if raw.get("name") or raw.get("modelName"):
+        out["model_name"] = raw.get("name") or raw.get("modelName")
+    if raw.get("description") or raw.get("userNote"):
+        out["description"] = raw.get("description") or raw.get("userNote")
+    if raw.get("userNote"):
+        out["notes"] = raw.get("userNote")
+    if usage_tips:
+        out["usage_tips"] = usage_tips
+    return out
+
+
 class ComfyUIClient:
-    """封装与 ComfyUI 的全部 HTTP 交互。"""
+    """封装与 ComfyUI 的全部 HTTP / WebSocket 交互与资源缓存。"""
 
     def __init__(
         self,
@@ -206,6 +374,9 @@ class ComfyUIClient:
         lora_manager_enabled: bool = True,
         request_timeout: float = 15.0,
         events_enabled: bool = False,
+        *,
+        headers: dict[str, str] | None = None,
+        comfy_user: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -216,57 +387,91 @@ class ComfyUIClient:
         self.cache_file = cache_file
         self.cache_ttl = cache_ttl
         self.lora_manager_enabled = bool(lora_manager_enabled)
+
+        self.transport = ComfyTransport(
+            self.base_url,
+            request_timeout=self.request_timeout,
+            headers=headers,
+            comfy_user=comfy_user,
+        )
+        self.capabilities = CapabilityDetector(self.transport)
+
         self._lora_manager_available: bool | None = None
         self._lora_manager_checked_at = 0.0
         self._lora_manager_catalog_cache: dict[str, dict] | None = None
         self._lora_manager_catalog_at = 0.0
         self._lora_manager_catalog_lock = asyncio.Lock()
-        # Civitai 只是最后的补全来源；按文件名缓存命中和未命中，避免每次
-        # 资源清单 TTL 到期都对全部 LoRA 重复搜索。
+        self._lora_manager_checkpoints_cache: dict[str, dict] | None = None
+        self._lora_manager_checkpoints_at = 0.0
+        self._lora_manager_embeddings_cache: dict[str, dict] | None = None
+        self._lora_manager_embeddings_at = 0.0
+
+        # Civitai 只是最后的补全来源；按文件名或哈希缓存命中和未命中
         self._civitai_lora_cache: dict[str, tuple[float, dict | None]] = {}
-        self._client: httpx.AsyncClient | None = None
         self._resource_lock = asyncio.Lock()
-        # /object_info 缓存（构造 UI 快照用），进程内一次
+
+        # /object_info 缓存（全量与按类轻量缓存分离）
         self._object_info: dict | None = None
         self._object_info_at = 0.0
         self._object_info_slow_until = 0.0
         self._object_info_lock = asyncio.Lock()
+        self._node_info_cache: dict[str, tuple[float, dict]] = {}
+
         self._memory_cache: dict | None = None
         self._cache_stamp = None
         self._metadata_task: asyncio.Task | None = None
         self._full_metadata_task: asyncio.Task | None = None
         self._warmup_task: asyncio.Task | None = None
         self._events = None
-        self._closed = False
+        self._closed_flag = False
         # 可选：civitai 客户端，用于本地 metadata 无触发词时在线回退
         self.civitai_client = None
 
+    @property
+    def _closed(self) -> bool:
+        return self._closed_flag
+
+    @_closed.setter
+    def _closed(self, value: bool) -> None:
+        self._closed_flag = bool(value)
+        if hasattr(self, "transport") and self.transport is not None:
+            self.transport._closed = bool(value)
+
+    @property
+    def _client(self) -> httpx.AsyncClient | None:
+        return self.transport._client
+
+    @_client.setter
+    def _client(self, value: httpx.AsyncClient | None) -> None:
+        self.transport._client = value
 
     @property
     def client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self.base_url,
-                timeout=httpx.Timeout(self.request_timeout, connect=min(5.0, self.request_timeout)),
-            )
-        return self._client
-
+        return self.transport.client
 
     async def close(self) -> None:
         """关闭底层连接，插件卸载（terminate）时调用。"""
         self._closed = True
-        tasks = [task for task in (getattr(self, "_metadata_task", None), getattr(self, "_full_metadata_task", None), getattr(self, "_warmup_task", None)) if task and not task.done()]
+        tasks = [
+            task
+            for task in (
+                getattr(self, "_metadata_task", None),
+                getattr(self, "_full_metadata_task", None),
+                getattr(self, "_warmup_task", None),
+            )
+            if task and not task.done()
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         if getattr(self, "_events", None) is not None:
             await self._events.close()
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        await self.transport.close()
         self._object_info = None
+        self._node_info_cache.clear()
         self._lora_manager_catalog_cache = None
-
+        self._lora_manager_checkpoints_cache = None
+        self._lora_manager_embeddings_cache = None
 
     async def _request_with_retry(
         self,
@@ -282,74 +487,118 @@ class ComfyUIClient:
         allow_not_found: bool = False,
         label: str = "",
     ) -> httpx.Response | None:
-        """带退避重试的 HTTP 请求；仅对连接级异常（ZeroTier 抽风）重试。
-
-        4xx/5xx 等明确失败不重试。最终失败返回 None。
-        allow_not_found=True 时返回 404 响应，让调用方按需回退。
-        log_errors=False 时静默失败（不打 ERROR 日志），用于预期可能 404 的探测请求。
-        """
-        last_exc: Exception | None = None
-        attempt = 0
-        for attempt in range(1, attempts + 1):
-            if self._closed:
-                return None
-            try:
-                resp = await self.client.request(
-                    method, path, params=params, json=json_body,
-                    timeout=self.request_timeout if timeout is None else timeout,
-                )
-                if not allow_not_found or resp.status_code != 404:
-                    resp.raise_for_status()
-                return resp
-            except retry_exc as e:
-                last_exc = e
-                if attempt < attempts:
-                    await asyncio.sleep(RETRY_BACKOFF * 2 ** (attempt - 1))
-                    continue
-            except httpx.HTTPError as e:
-                last_exc = e
-                break
-        if log_errors:
-            where = f" {label}" if label else ""
-            logger.error(
-                f"[ComfyUIDirect] {method} {self.base_url}{path}{where} 失败 "
-                f"({attempt} 次尝试): {last_exc}"
-            )
-        return None
-
+        """向后兼容包装：委托给 ComfyTransport.request。"""
+        return await self.transport.request(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+            attempts=attempts,
+            retry_exc=retry_exc,
+            log_errors=log_errors,
+            allow_not_found=allow_not_found,
+            label=label,
+        )
 
     async def _get(self, path: str, params: dict | None = None) -> Any:
         """GET（幂等，自动重试），失败返回 None。"""
-        resp = await self._request_with_retry("GET", path, params=params)
-        if resp is None:
+        data, _ = await self.transport.get_json(path, params=params)
+        return data
+
+    # ------------------------------------------------------------------
+    # Capabilities & Targeted Node Introspection (/object_info/{class})
+    # ------------------------------------------------------------------
+
+    async def probe_capabilities(self, *, force: bool = False) -> dict[str, Any]:
+        """探测 /features、/extensions、/models 并返回能力摘要。"""
+        return await self.capabilities.probe(force=force)
+
+    async def discover_model_folders(self, *, force: bool = False) -> list[str]:
+        """通过 GET /models 动态发现服务端注册的全部模型目录（404 自动回退默认列表）。"""
+        await self.capabilities.probe(force=force)
+        return self.capabilities.get_model_folders()
+
+    async def get_node_info(
+        self, node_class: str, *, refresh: bool = False
+    ) -> dict[str, Any] | None:
+        """按节点类名精准拉取 GET /object_info/{node_class}（<50ms，不触发全量 /object_info）。"""
+        cls = str(node_class or "").strip()
+        if not cls:
             return None
-        try:
-            return resp.json()
-        except ValueError as e:
-            # 空响应体/非 JSON（如 ComfyUI 刚启动未就绪时）按失败处理
-            logger.warning(f"[ComfyUIDirect] GET {self.base_url}{path} 响应非 JSON: {e}")
-            return None
+        ttl = max(int(self.cache_ttl or 600), 60)
+        now = time.monotonic()
+
+        if not refresh:
+            cached = self._node_info_cache.get(cls)
+            if cached is not None and (now - cached[0]) < ttl:
+                return copy.deepcopy(cached[1])
+            if (
+                self._object_info is not None
+                and cls in self._object_info
+                and (now - self._object_info_at) < ttl
+            ):
+                info = self._object_info[cls]
+                if isinstance(info, dict):
+                    self._node_info_cache[cls] = (now, info)
+                    return copy.deepcopy(info)
+
+        data, status = await self.transport.get_object_info(cls, attempts=1)
+        if status == 200 and isinstance(data, dict):
+            info = data.get(cls)
+            if isinstance(info, dict):
+                self._node_info_cache[cls] = (time.monotonic(), info)
+                return copy.deepcopy(info)
+        return None
+
+    async def get_nodes_info(
+        self, node_classes: Iterable[str], *, refresh: bool = False
+    ) -> dict[str, dict[str, Any]]:
+        """并发拉取一组节点类的 /object_info/{node_class}（带 TTL 缓存，绝不阻塞全量拉取）。"""
+        unique = list(dict.fromkeys(str(c).strip() for c in node_classes if str(c or "").strip()))
+        if not unique:
+            return {}
+        sem = asyncio.Semaphore(8)
+        results: dict[str, dict[str, Any]] = {}
+
+        async def _fetch_one(cls: str) -> None:
+            async with sem:
+                info = await self.get_node_info(cls, refresh=refresh)
+                if isinstance(info, dict):
+                    results[cls] = info
+
+        await asyncio.gather(*(_fetch_one(cls) for cls in unique))
+        return results
+
+    async def get_sampler_and_scheduler_options(self) -> dict[str, list[str]]:
+        """从 /object_info/KSampler 动态获取采样器与调度器列表，失败回退安全默认值。"""
+        info = await self.get_node_info("KSampler")
+        samplers: list[str] = []
+        schedulers: list[str] = []
+        if isinstance(info, dict):
+            required = (info.get("input") or {}).get("required") or {}
+            samplers = [str(x) for x in extract_combo_options(required.get("sampler_name")) if str(x)]
+            schedulers = [str(x) for x in extract_combo_options(required.get("scheduler")) if str(x)]
+        return {
+            "samplers": samplers or list(DEFAULT_SAMPLERS),
+            "schedulers": schedulers or list(DEFAULT_SCHEDULERS),
+        }
 
     async def get_object_info(self, force_refresh: bool = False) -> dict | None:
         async with self._object_info_lock:
-            if (not force_refresh and self._object_info is not None
-                    and time.monotonic() - self._object_info_at < max(self.cache_ttl, 60)):
+            if (
+                not force_refresh
+                and self._object_info is not None
+                and time.monotonic() - self._object_info_at < max(self.cache_ttl, 60)
+            ):
                 return self._object_info
             started = time.monotonic()
             # /object_info 在节点众多的 ComfyUI 上单次可能耗时 15-30s；单次宽容超时避免 3 次重试把服务端主线程彻底堵死
-            resp = await self._request_with_retry(
-                "GET",
-                "/object_info",
+            data, _ = await self.transport.get_object_info(
+                None,
                 timeout=max(self.request_timeout, 45.0),
                 attempts=1,
-                label="节点定义",
             )
-            data = None
-            if resp is not None:
-                try:
-                    data = resp.json()
-                except ValueError as e:
-                    logger.warning(f"[ComfyUIDirect] GET {self.base_url}/object_info 响应非 JSON: {e}")
             elapsed = time.monotonic() - started
             if isinstance(data, dict) and data:
                 self._object_info = data
@@ -361,7 +610,6 @@ class ComfyUIClient:
                 return self._object_info
             self._object_info_slow_until = time.monotonic() + 300.0
             return None if force_refresh else self._object_info
-
 
     async def ping(self, timeout: float = 5.0) -> bool:
         """轻量连通性探测（用于 WebUI 状态灯），ZeroTier 抽风时重试 2 次。"""
@@ -383,48 +631,51 @@ class ComfyUIClient:
         """拉取 /object_info（进程内缓存），失败返回 None。"""
         return await self.get_object_info()
 
-
     def _meta_debug(self, msg: str) -> None:
         """调试日志统一走 logger.debug，不再同步写插件目录文件。"""
         debug_fn = getattr(logger, "debug", None)
         if callable(debug_fn):
             debug_fn(f"[ComfyUIDirect:meta] {msg}")
 
-    async def submit_prompt_detail(
-        self, workflow: dict, ui_workflow: dict | None = None
-    ) -> tuple[str | None, str | None]:
-        """提交工作流，返回 (prompt_id, 错误信息)。成功时错误信息为 None。
+    # ------------------------------------------------------------------
+    # Prompt Submission & Queue Control
+    # ------------------------------------------------------------------
 
-        提交时同步构造 UI 格式快照塞进 extra_data.extra_pnginfo，
-        ComfyUI 保存 PNG 时会内嵌 workflow 元数据，前端拖图即可完整
-        还原（含 rgthree lora 槽）。快照构造失败则裸提交兜底。
-
-        400 时解析 ComfyUI 的 {"error": {...}, "node_errors": {...}} 结构，
-        把真实失败原因（缺节点/模型不存在等）带回来，而不是笼统报"无法连接"。
-
-        重试策略（ZeroTier 抽风防护）：只对"TCP 连接未建立"的异常重试
-        （ConnectError/ConnectTimeout = 请求肯定没发出去，安全）；ReadTimeout
-        不重试——服务端可能已收下任务，重试会重复出图，改为提示"可能已提交"。
-        """
-        if self._closed:
-            return None, "插件连接已关闭，请重新加载后确认任务状态。"
-        body: dict = {"prompt": workflow}
+    def _build_prompt_body(
+        self,
+        workflow: dict,
+        ui_workflow: dict | None = None,
+        *,
+        front: bool = False,
+        number: float | None = None,
+        partial_execution_targets: list[str] | None = None,
+        prompt_id: str | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"prompt": workflow}
         events = self.start_events()
         if events is not None:
             body["client_id"] = events.client_id
+        if front:
+            body["front"] = True
+        if number is not None:
+            body["number"] = number
+        if partial_execution_targets:
+            body["partial_execution_targets"] = [str(nid) for nid in partial_execution_targets]
+        if prompt_id and str(prompt_id).strip():
+            body["prompt_id"] = str(prompt_id).strip()
+
         self._meta_debug("submit_called")
         try:
             try:
                 from ..workflows.ui_conversion import build_extra_pnginfo
             except ImportError:
-                from astrbot_plugin_kuyo_comfyflow.api_to_ui import build_extra_pnginfo  # 沙箱/包环境兜底
+                from astrbot_plugin_kuyo_comfyflow.api_to_ui import build_extra_pnginfo
 
             if ui_workflow is not None:
                 body["extra_data"] = {"extra_pnginfo": {"workflow": ui_workflow}}
                 self._meta_debug("inject_original_ui")
             else:
-                # 仅使用已就绪的内存 /object_info 注入可选 UI 快照；绝不在提交前现拉全量 /object_info，
-                # 避免节点众多的 ComfyUI 上同步阻塞主事件循环导致紧随其后的 POST /prompt 必然超时。
+                # 仅使用已就绪的内存 /object_info 注入可选 UI 快照；绝不在提交前现拉全量 /object_info
                 objinfo = self._object_info
                 if objinfo:
                     extra_pnginfo = build_extra_pnginfo(workflow, objinfo)
@@ -438,89 +689,147 @@ class ComfyUIClient:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ComfyUIDirect] 元数据注入失败，按裸提交继续: {e}")
             self._meta_debug(f"inject_fail: {e!r}")
-        last_err: Exception | None = None
-        submit_timeout = httpx.Timeout(
-            max(self.request_timeout, 30.0),
-            connect=min(5.0, self.request_timeout),
-        )
-        for i in range(2):
-            try:
-                resp = await self.client.post("/prompt", json=body, timeout=submit_timeout)
-                last_err = None
-            except SUBMIT_RETRYABLE_EXC as e:
-                last_err = e
-                if i == 0:
-                    logger.warning(
-                        f"[ComfyUIDirect] POST /prompt 连接失败（ZeroTier 抽风?），"
-                        f"重试: {e}"
-                    )
-                    await asyncio.sleep(1.2)
-                    continue
-            except httpx.ReadTimeout as e:
-                # 响应超时：任务可能已提交，不重试，让上层查队列确认
-                logger.error(
-                    f"[ComfyUIDirect] POST /prompt 响应超时，任务可能已提交，"
-                    f"请查队列确认: {e}"
-                )
-                return None, "提交请求超时，任务可能已在 ComfyUI 排队，请先确认队列避免重复生成。"
-            except httpx.HTTPError as e:
-                last_err = e
-                break
-            break
-        if last_err is not None:
-            logger.error(f"[ComfyUIDirect] POST {self.base_url}/prompt 失败: {last_err}")
-            return None, f"无法连接 ComfyUI（{self.base_url}）：{last_err}"
-        if resp.status_code != 200:
-            msg = f"ComfyUI 返回 HTTP {resp.status_code}"
-            hints: list[str] = []
-            try:
-                body = resp.json()
-                err = body.get("error", {})
-                node_errors = body.get("node_errors") or {}
-                if err:
-                    msg = f"{err.get('message', msg)}"
-                if node_errors:
-                    parts = []
-                    for nid, detail in node_errors.items():
-                        if not isinstance(detail, dict):
-                            continue
-                        cls = detail.get("class_type") or "?"
-                        for e0 in detail.get("errors") or []:
-                            info = e0.get("extra_info") or {}
-                            param = info.get("input_name") or e0.get("details") or "?"
-                            bad = info.get("input_value")
-                            seg = f"节点{nid}({cls}) 参数「{param}」"
-                            if bad is not None:
-                                seg += f" 值「{str(bad)[:80]}」"
-                            seg += f": {e0.get('message', '?')}"
-                            parts.append(seg)
-                            if info.get("input_name") in (
-                                "unet_name",
-                                "ckpt_name",
-                                "lora_name",
-                                "vae_name",
-                            ):
-                                hints.append(
-                                    "用 comfyui_lookup 查询模型或 LoRA，并检查当前工作流的加载节点是否支持该文件"
-                                )
-                    if parts:
-                        msg += "（" + "；".join(parts[:3]) + "）"
-            except (ValueError, AttributeError):
-                pass
-            if hints:
-                msg += "。提示：" + "；".join(sorted(set(hints)))
-            logger.error(f"[ComfyUIDirect] 提交失败: {msg}")
-            return None, msg
-        try:
-            data = resp.json()
-        except ValueError:
-            return None, "ComfyUI 响应格式异常"
-        pid = data.get("prompt_id")
-        if not pid:
-            logger.error("[ComfyUIDirect] 未获取到 prompt_id")
-            return None, "ComfyUI 未返回 prompt_id"
-        return pid, None
+        return body
 
+    async def submit_prompt_detailed(
+        self,
+        workflow: dict,
+        ui_workflow: dict | None = None,
+        *,
+        front: bool = False,
+        number: float | None = None,
+        partial_execution_targets: list[str] | None = None,
+        prompt_id: str | None = None,
+    ) -> dict[str, Any]:
+        """结构化提交工作流，返回 {ok, prompt_id, number, error, error_code, node_errors}。"""
+        if self._closed:
+            return {
+                "ok": False,
+                "prompt_id": None,
+                "number": None,
+                "error": "插件连接已关闭，请重新加载后确认任务状态。",
+                "error_code": "COMFYUI_UNREACHABLE",
+                "node_errors": [],
+            }
+        body = self._build_prompt_body(
+            workflow,
+            ui_workflow,
+            front=front,
+            number=number,
+            partial_execution_targets=partial_execution_targets,
+            prompt_id=prompt_id,
+        )
+        try:
+            data = await self.transport.post_prompt(body)
+            return {
+                "ok": True,
+                "prompt_id": str(data["prompt_id"]),
+                "number": data.get("number"),
+                "error": None,
+                "error_code": None,
+                "node_errors": [],
+            }
+        except SubmitUncertainError as e:
+            return {
+                "ok": False,
+                "prompt_id": None,
+                "number": None,
+                "error": str(e),
+                "error_code": "SUBMIT_UNCERTAIN",
+                "node_errors": [],
+            }
+        except PromptValidationError as e:
+            return {
+                "ok": False,
+                "prompt_id": None,
+                "number": None,
+                "error": str(e),
+                "error_code": "WORKFLOW_INVALID",
+                "node_errors": e.node_errors,
+            }
+        except ComfyTransportError as e:
+            return {
+                "ok": False,
+                "prompt_id": None,
+                "number": None,
+                "error": str(e),
+                "error_code": "COMFYUI_UNREACHABLE",
+                "node_errors": [],
+            }
+
+    async def submit_prompt_detail(
+        self,
+        workflow: dict,
+        ui_workflow: dict | None = None,
+        *,
+        front: bool = False,
+        number: float | None = None,
+        partial_execution_targets: list[str] | None = None,
+        prompt_id: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """提交工作流，返回 (prompt_id, 错误信息)。成功时错误信息为 None。"""
+        res = await self.submit_prompt_detailed(
+            workflow,
+            ui_workflow,
+            front=front,
+            number=number,
+            partial_execution_targets=partial_execution_targets,
+            prompt_id=prompt_id,
+        )
+        return res["prompt_id"], res["error"]
+
+    async def submit_prompt(
+        self,
+        workflow: dict,
+        ui_workflow: dict | None = None,
+        *,
+        front: bool = False,
+        number: float | None = None,
+        partial_execution_targets: list[str] | None = None,
+        prompt_id: str | None = None,
+    ) -> str | None:
+        """提交工作流快捷入口，仅返回 prompt_id（失败返回 None）。"""
+        pid, _ = await self.submit_prompt_detail(
+            workflow,
+            ui_workflow,
+            front=front,
+            number=number,
+            partial_execution_targets=partial_execution_targets,
+            prompt_id=prompt_id,
+        )
+        return pid
+
+    async def get_queue_depth(self) -> int | None:
+        """GET /prompt -> 轻量队列剩余数量。"""
+        return await self.transport.get_prompt_queue_depth()
+
+    async def get_queue(self) -> dict | None:
+        """GET /queue → {"queue_running": [...], "queue_pending": [...]}。"""
+        return await self.transport.get_queue()
+
+    async def delete_queue_items(self, prompt_ids: list[str]) -> bool:
+        """POST /queue {"delete": [...]}：从待执行队列移除任务（对运行中任务无效）。"""
+        return await self.transport.post_queue(delete=prompt_ids)
+
+    async def clear_queue(self) -> bool:
+        """POST /queue {"clear": true}：清空全部待执行队列。"""
+        return await self.transport.post_queue(clear=True)
+
+    async def interrupt(
+        self,
+        prompt_id: str | None = None,
+        *,
+        verify_running: bool = False,
+    ) -> bool:
+        """POST /interrupt：带 prompt_id 时定向中断该任务（新版），否则全局中断。"""
+        return await self.transport.post_interrupt(
+            prompt_id=prompt_id,
+            verify_running=verify_running,
+        )
+
+    # ------------------------------------------------------------------
+    # History & Unified Jobs API (with automatic /queue + /history fallback)
+    # ------------------------------------------------------------------
 
     async def poll_history(self, prompt_id: str) -> dict | None:
         """查询执行历史（outputs 部分）；未完成/不存在返回 None。"""
@@ -536,35 +845,45 @@ class ComfyUIClient:
             return history[prompt_id]
         return None
 
-    async def list_history(self, max_items: int = 12) -> list[dict]:
-        """最近执行记录，用于 WebUI 从 ComfyUI 导入工作流。"""
+    async def clear_history(
+        self,
+        prompt_ids: list[str] | None = None,
+        *,
+        clear_all: bool = False,
+    ) -> bool:
+        """POST /history：删除指定 prompt_id 历史或清空全部历史。"""
+        return await self.transport.post_history(delete=prompt_ids, clear=clear_all)
+
+    async def list_history(
+        self,
+        max_items: int = 12,
+        *,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """最近执行记录（支持 offset、耗时、缓存命中节点及非图片输出）。"""
         limit = max(1, int(max_items or 12))
-        history = None
-        resp = await self._request_with_retry(
-            "GET",
-            "/history",
-            params={"max_items": limit},
-            allow_not_found=True,
-            label="历史记录",
+        off = max(0, int(offset or 0))
+        history, status = await self.transport.get_history(
+            None,
+            max_items=limit,
+            offset=off if off > 0 else None,
+            allow_status={400, 404, 422},
         )
-        # 仅在旧版 ComfyUI 不支持 max_items（400/404/422）时才回退无参数全量 /history，
-        # 避免超时/网络抖动时再发起 3 次无上限全量历史拉取雪上加霜。
-        if resp is not None and resp.status_code in {400, 404, 422}:
-            history = await self._get("/history")
-        elif resp is not None:
-            try:
-                history = resp.json()
-            except ValueError as e:
-                logger.warning(f"[ComfyUIDirect] GET {self.base_url}/history 响应非 JSON: {e}")
+        # 仅在旧版 ComfyUI 不支持 max_items/offset（400/404/422）时才回退无参数 /history，
+        # 避免超时/网络抖动时再发起无上限全量历史拉取雪上加霜。
+        if status in {400, 404, 422}:
+            history, _ = await self.transport.get_history(None)
         if not isinstance(history, dict):
             return []
-        rows: list[dict] = []
+
+        rows: list[dict[str, Any]] = []
         for pid, entry in history.items():
             if not isinstance(entry, dict):
                 continue
             prompt = entry.get("prompt")
             number = 0
             wf = None
+            create_time = None
             if isinstance(prompt, list) and len(prompt) >= 3:
                 try:
                     number = int(prompt[0])
@@ -572,12 +891,17 @@ class ComfyUIClient:
                     number = 0
                 if isinstance(prompt[2], dict):
                     wf = prompt[2]
+                if len(prompt) >= 4 and isinstance(prompt[3], dict):
+                    create_time = prompt[3].get("create_time")
+
+            outputs = entry.get("outputs") or {}
+            extracted = extract_history_outputs(outputs)
             images = [
                 str(img.get("filename"))
-                for out in (entry.get("outputs") or {}).values()
-                for img in (out.get("images") or [])
-                if isinstance(img, dict) and img.get("filename")
+                for img in extracted["images"]
+                if img.get("filename")
             ]
+            timing = extract_history_timing(entry.get("status"))
             rows.append(
                 {
                     "prompt_id": pid,
@@ -586,38 +910,363 @@ class ComfyUIClient:
                     "workflow": wf,
                     "has_workflow": isinstance(wf, dict) and bool(wf),
                     "images": images,
+                    "gifs": [str(x["filename"]) for x in extracted["gifs"]],
+                    "videos": [str(x["filename"]) for x in extracted["videos"]],
+                    "audio": [str(x["filename"]) for x in extracted["audio"]],
+                    "text": [str(x["text"]) for x in extracted["text"]],
+                    "create_time": create_time,
+                    "started_at": timing["started_at"],
+                    "finished_at": timing["finished_at"],
+                    "duration_ms": timing["duration_ms"],
+                    "cached_nodes": timing["cached_nodes"],
+                    "meta": entry.get("meta") if isinstance(entry.get("meta"), dict) else {},
                 }
             )
         rows.sort(key=lambda r: r.get("number") or 0, reverse=True)
-        return rows[:max_items]
+        if status in {400, 404, 422} and off > 0:
+            return rows[off : off + limit]
+        return rows[:limit]
 
-    async def get_queue(self) -> dict | None:
-        """GET /queue → {"queue_running": [...], "queue_pending": [...]}。"""
-        return await self._get("/queue")
+    async def get_jobs(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """优先调用 GET /api/jobs，404 时无缝回退 /queue + /history 合并视图。"""
+        limit = max(1, int(limit or 20))
+        offset = max(0, int(offset or 0))
+        if self.capabilities.can_try("jobs"):
+            data, code = await self.transport.get_jobs(
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
+            self.capabilities.mark_from_status("jobs", code)
+            if code == 200:
+                if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+                    return [j for j in data["jobs"] if isinstance(j, dict)]
+                if isinstance(data, list):
+                    return [j for j in data if isinstance(j, dict)]
+
+        # 优雅回退：合并 /queue 与 /history
+        wanted = {s.strip().casefold() for s in str(status or "").split(",") if s.strip()}
+        queue, history_rows = await asyncio.gather(
+            self.get_queue(),
+            self.list_history(max_items=limit + offset),
+        )
+        jobs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        if isinstance(queue, dict):
+            for qkey, jstatus in (("queue_running", "in_progress"), ("queue_pending", "pending")):
+                if wanted and jstatus not in wanted:
+                    continue
+                for item in queue.get(qkey) or []:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2:
+                        pid = str(item[1])
+                        seen.add(pid)
+                        jobs.append(
+                            {
+                                "id": pid,
+                                "prompt_id": pid,
+                                "number": item[0],
+                                "status": jstatus,
+                                "source": "queue_fallback",
+                            }
+                        )
+        for row in history_rows:
+            pid = str(row.get("prompt_id") or "")
+            if not pid or pid in seen:
+                continue
+            raw_status = str(row.get("status") or "").casefold()
+            mapped = "completed" if raw_status == "success" else ("failed" if raw_status == "error" else raw_status or "completed")
+            if wanted and mapped not in wanted:
+                continue
+            jobs.append(
+                {
+                    "id": pid,
+                    "prompt_id": pid,
+                    "number": row.get("number"),
+                    "status": mapped,
+                    "duration_ms": row.get("duration_ms"),
+                    "images": row.get("images") or [],
+                    "outputs_count": len(row.get("images") or []) + len(row.get("gifs") or []) + len(row.get("videos") or []) + len(row.get("audio") or []),
+                    "source": "history_fallback",
+                }
+            )
+        return jobs[offset : offset + limit]
+
+    async def get_job(self, job_id: str) -> dict[str, Any] | None:
+        """优先调用 GET /api/jobs/{job_id}，404 时回退 /history/{id} + /queue。"""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return None
+        if self.capabilities.can_try("jobs"):
+            data, code = await self.transport.get_job(jid)
+            if code in {404, 405, 501}:
+                # 仅在 /api/jobs 未确认可用时标记不支持（避免单条不存在的 job_id 误判端点 404）
+                if self.capabilities.is_available("jobs") is not True:
+                    self.capabilities.mark("jobs", False)
+            elif code == 200 and isinstance(data, dict):
+                self.capabilities.mark("jobs", True)
+                return data
+
+        entry = await self.get_history_entry(jid)
+        if isinstance(entry, dict):
+            st = entry.get("status") or {}
+            raw_status = str(st.get("status_str") or "").casefold()
+            mapped = "completed" if raw_status == "success" else ("failed" if raw_status == "error" else raw_status or "completed")
+            timing = extract_history_timing(st)
+            return {
+                "id": jid,
+                "prompt_id": jid,
+                "status": mapped,
+                "outputs": entry.get("outputs") or {},
+                "duration_ms": timing["duration_ms"],
+                "cached_nodes": timing["cached_nodes"],
+                "error": execution_error_message(st) if mapped == "failed" else None,
+                "source": "history_fallback",
+            }
+        queue = await self.get_queue()
+        if isinstance(queue, dict):
+            for qkey, jstatus in (("queue_running", "in_progress"), ("queue_pending", "pending")):
+                for item in queue.get(qkey) or []:
+                    if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]) == jid:
+                        return {
+                            "id": jid,
+                            "prompt_id": jid,
+                            "number": item[0],
+                            "status": jstatus,
+                            "source": "queue_fallback",
+                        }
+        return None
+
+    async def cancel_job(self, job_id: str) -> dict[str, Any]:
+        """优先调用原子接口 POST /api/jobs/{id}/cancel，404 时安全回退 /queue delete 或定向 /interrupt。"""
+        jid = str(job_id or "").strip()
+        if not jid:
+            return {"ok": False, "method": "none", "error": "job_id 不能为空"}
+
+        if self.capabilities.can_try("jobs"):
+            ok, code = await self.transport.cancel_job(jid)
+            if code in {200, 202, 204}:
+                self.capabilities.mark("jobs", True)
+                return {"ok": True, "method": "api_jobs_cancel", "job_id": jid}
+            if code in {404, 405, 501} and self.capabilities.is_available("jobs") is not True:
+                self.capabilities.mark("jobs", False)
+
+        queue = await self.get_queue()
+        if isinstance(queue, dict):
+            pending = {
+                str(item[1])
+                for item in (queue.get("queue_pending") or [])
+                if isinstance(item, (list, tuple)) and len(item) > 1
+            }
+            if jid in pending:
+                deleted = await self.delete_queue_items([jid])
+                return {"ok": deleted, "method": "queue_delete", "job_id": jid}
+            running = {
+                str(item[1])
+                for item in (queue.get("queue_running") or [])
+                if isinstance(item, (list, tuple)) and len(item) > 1
+            }
+            if jid in running:
+                interrupted = await self.interrupt(prompt_id=jid)
+                return {"ok": interrupted, "method": "interrupt", "job_id": jid}
+            return {"ok": False, "method": "not_active", "job_id": jid}
+
+        # /queue 获取失败时的兜底定向中断
+        interrupted = await self.interrupt(prompt_id=jid)
+        return {"ok": interrupted, "method": "interrupt_fallback", "job_id": jid}
+
+    # ------------------------------------------------------------------
+    # System Stats, Memory & Server Workflows / Templates / Logs
+    # ------------------------------------------------------------------
 
     async def get_system_stats(self) -> dict | None:
         """GET /system_stats → 系统/设备/显存信息。"""
-        return await self._get("/system_stats")
+        return await self.transport.get_system_stats()
+
+    @staticmethod
+    def _total_vram_free(stats: dict | None) -> int | None:
+        if not isinstance(stats, dict):
+            return None
+        devices = stats.get("devices")
+        if not isinstance(devices, list) or not devices:
+            return None
+        total = 0
+        found = False
+        for dev in devices:
+            if isinstance(dev, dict) and isinstance(dev.get("vram_free"), (int, float)):
+                total += int(dev["vram_free"])
+                found = True
+        return total if found else None
+
+    async def free_memory(self, unload_models: bool = True, free_cache: bool = True) -> bool:
+        """POST /free：卸载模型/清空执行器缓存，释放显存。"""
+        return await self.transport.post_free(
+            unload_models=unload_models,
+            free_memory=free_cache,
+        )
+
+    async def free_memory_detailed(
+        self,
+        unload_models: bool = True,
+        free_memory: bool = True,
+    ) -> dict[str, Any]:
+        """释放显存并对比前后 VRAM 变化，返回结构化诊断结果。"""
+        before_stats = await self.get_system_stats()
+        before_free = self._total_vram_free(before_stats)
+        ok = await self.transport.post_free(
+            unload_models=unload_models,
+            free_memory=free_memory,
+        )
+        after_stats = await self.get_system_stats() if ok else None
+        after_free = self._total_vram_free(after_stats)
+        freed = (
+            max(0, after_free - before_free)
+            if isinstance(before_free, int) and isinstance(after_free, int)
+            else None
+        )
+        return {
+            "ok": ok,
+            "unload_models": bool(unload_models),
+            "free_memory": bool(free_memory),
+            "vram_free_before": before_free,
+            "vram_free_after": after_free,
+            "freed_vram_bytes": freed,
+        }
+
+    async def list_server_workflows(
+        self,
+        directory: str = "workflows/",
+        *,
+        recurse: bool = True,
+    ) -> list[dict[str, Any]]:
+        """列出 ComfyUI WebUI 服务端保存的工作流（优先 /api/v2/userdata，自动回退 /api/userdata）。"""
+        data: list[Any] | None = None
+        if self.capabilities.can_try("userdata_v2"):
+            data, code = await self.transport.list_userdata(
+                directory, recurse=recurse, full_info=True, use_v2=True
+            )
+            self.capabilities.mark_from_status("userdata_v2", code)
+        if data is None and self.capabilities.can_try("userdata"):
+            data, code = await self.transport.list_userdata(
+                directory, recurse=recurse, full_info=True, use_v2=False
+            )
+            self.capabilities.mark_from_status("userdata", code)
+        if not isinstance(data, list):
+            return []
+        prefix = directory.strip("/")
+        rows: list[dict[str, Any]] = []
+        for item in data:
+            if isinstance(item, str):
+                rel = item
+                full = f"{prefix}/{rel}" if prefix and not rel.startswith(prefix + "/") else rel
+                rows.append({"path": full, "name": PurePosixPath(rel).name, "size": None, "modified": None})
+            elif isinstance(item, dict) and item.get("path"):
+                rel = str(item["path"])
+                full = f"{prefix}/{rel}" if prefix and not rel.startswith(prefix + "/") else rel
+                rows.append(
+                    {
+                        "path": full,
+                        "name": PurePosixPath(rel).name,
+                        "size": item.get("size"),
+                        "modified": item.get("modified"),
+                    }
+                )
+        return rows
+
+    async def get_server_workflow(self, path: str) -> dict[str, Any] | None:
+        """读取 ComfyUI 服务端 userdata 中的单个工作流 JSON。"""
+        clean = str(path or "").strip()
+        if not clean:
+            return None
+        raw, code = await self.transport.get_userdata(clean)
+        if code != 200 or not raw:
+            return None
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    async def get_workflow_templates(self) -> dict[str, list[str]]:
+        """获取服务端内置及扩展注册的工作流模板目录（GET /api/workflow_templates）。"""
+        if not self.capabilities.can_try("workflow_templates"):
+            return {}
+        data, code = await self.transport.get_workflow_templates()
+        self.capabilities.mark_from_status("workflow_templates", code)
+        if code == 200 and isinstance(data, dict):
+            return {
+                str(k): [str(x) for x in v]
+                for k, v in data.items()
+                if isinstance(v, list)
+            }
+        return {}
+
+    async def get_node_replacements(self) -> dict[str, Any]:
+        """获取服务端已废弃节点替换规则（GET /api/node_replacements）。"""
+        if not self.capabilities.can_try("node_replacements"):
+            return {}
+        data, code = await self.transport.get_node_replacements()
+        self.capabilities.mark_from_status("node_replacements", code)
+        return dict(data) if code == 200 and isinstance(data, dict) else {}
+
+    async def get_server_logs(self, tail: int = 80) -> list[dict[str, Any]]:
+        """读取服务端最近日志行（GET /internal/logs/raw，404/403 静默降级返回空列表）。"""
+        if not self.capabilities.can_try("internal_logs"):
+            return []
+        data, code = await self.transport.get_internal_logs_raw()
+        self.capabilities.mark_from_status("internal_logs", code)
+        if code != 200 or not isinstance(data, dict):
+            return []
+        entries = data.get("entries")
+        if not isinstance(entries, list):
+            return []
+        limit = max(1, min(500, int(tail or 80)))
+        return [e for e in entries[-limit:] if isinstance(e, dict)]
+
+    # ------------------------------------------------------------------
+    # Safetensors Metadata, rgthree & LoRA Manager
+    # ------------------------------------------------------------------
 
     # /view_metadata 各资源类型的候选目录（safetensors 头部元数据）
     METADATA_FOLDERS: dict[str, list[str]] = {
-        "unet_name": ["unet", "checkpoints"],
+        "unet_name": ["diffusion_models", "unet", "checkpoints"],
         "lora_name": ["loras"],
-        "clip_name": ["clip"],
+        "clip_name": ["text_encoders", "clip"],
         "vae_name": ["vae"],
     }
+
+    async def get_safetensors_metadata(
+        self, folder: str, filename: str
+    ) -> dict[str, Any] | None:
+        """读取单个模型文件的 safetensors 头部 __metadata__（兼容新版/旧版目录名）。"""
+        key = folder.casefold()
+        canonical = _LEGACY_MODEL_FOLDERS.get(key, key)
+        legacy = next(
+            (old for old, cur in _LEGACY_MODEL_FOLDERS.items() if cur == canonical),
+            None,
+        )
+        candidates = (folder, canonical, legacy) if legacy else (folder, canonical)
+        for cat in dict.fromkeys(c for c in candidates if c):
+            data, code = await self.transport.get_view_metadata(cat, filename)
+            if code == 200 and isinstance(data, dict):
+                return data
+        return None
 
     async def get_model_metadata(
         self, filename: str, folders: list[str] | None = None
     ) -> dict | None:
-        """GET /view_metadata/{folder}?filename=：读 safetensors 头部 __metadata__。
-
-        按资源目录候选逐个尝试；无元数据头/文件不存在/空响应返回 None。
-        folders 传 None 时尝试全部资源目录，否则只试指定目录（避免逐目录 404）。
-        404 时不走重试也不打 ERROR 日志，仅 debug 级别记录。
-        """
+        """GET /view_metadata/{folder}?filename=：读 safetensors 头部 __metadata__。"""
         if folders is None:
-            folders = [f for names in self.METADATA_FOLDERS.values() for f in names]
+            folders = list(
+                dict.fromkeys(
+                    f for names in self.METADATA_FOLDERS.values() for f in names
+                )
+            )
         for folder in folders:
             resp = await self._request_with_retry(
                 "GET",
@@ -629,14 +1278,31 @@ class ComfyUIClient:
             if resp is None:
                 continue
             try:
-                return resp.json()
+                data = resp.json()
+                if isinstance(data, dict):
+                    return data
             except ValueError:
                 continue
         return None
 
-    # ------------------------------------------------------------------
-    # LoRA Manager metadata: remote ComfyUI plugin API, optional
-    # ------------------------------------------------------------------
+    async def get_rgthree_lora_info(self, filename: str) -> dict[str, Any] | None:
+        """当 LoRA Manager 不可用时，尝试读取 rgthree /rgthree/api/loras/info 侧车元数据。"""
+        if not self.capabilities.can_try("rgthree_loras"):
+            return None
+        data, code = await self.transport.get_json(
+            "/rgthree/api/loras/info",
+            params={"file": filename},
+            attempts=1,
+            allow_not_found=True,
+            allow_status={404, 405, 501},
+            log_errors=False,
+            label=f"rgthree LoRA {filename}",
+        )
+        self.capabilities.mark_from_status("rgthree_loras", code)
+        if code == 200 and isinstance(data, dict):
+            parsed = _normalize_rgthree_lora_info(data)
+            return parsed if len(parsed) > 1 else None
+        return None
 
     # 兼容已有调用方通过客户端访问的两个解析入口。
     normalize_lora_metadata = staticmethod(normalize_lora_metadata)
@@ -655,6 +1321,63 @@ class ComfyUIClient:
     def _set_lora_manager_available(self, available: bool) -> None:
         self._lora_manager_available = available
         self._lora_manager_checked_at = time.monotonic()
+        self.capabilities.mark("lm_loras", available)
+
+    async def _fetch_lm_paginated_catalog(
+        self,
+        endpoint: str,
+        cap_key: str,
+    ) -> dict[str, dict] | None:
+        async def _fetch_page(page_num: int) -> tuple[list[dict] | None, int, int]:
+            resp = await self._request_with_retry(
+                "GET",
+                endpoint,
+                params={"page": page_num, "page_size": 100, "sort_by": "name"},
+                attempts=1,
+                allow_not_found=True,
+                log_errors=False,
+            )
+            if resp is None:
+                return None, 1, 0
+            if resp.status_code != 200:
+                return None, 1, resp.status_code
+            try:
+                data = resp.json()
+            except ValueError:
+                return None, 1, resp.status_code
+            if isinstance(data, dict):
+                page_items = [
+                    x
+                    for x in (data.get("items") or data.get("models") or [])
+                    if isinstance(x, dict)
+                ]
+                try:
+                    tp = max(1, min(100, int(data.get("total_pages") or 1)))
+                except (TypeError, ValueError):
+                    tp = 1
+                return page_items, tp, 200
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, dict)], 1, 200
+            return None, 1, resp.status_code
+
+        first_items, total_pages, code = await _fetch_page(1)
+        self.capabilities.mark_from_status(cap_key, code)
+        if first_items is None:
+            return None
+        items: list[dict] = list(first_items)
+        if total_pages > 1:
+            sem = asyncio.Semaphore(4)
+
+            async def _bounded(p: int) -> list[dict] | None:
+                async with sem:
+                    page_items, _, _ = await _fetch_page(p)
+                    return page_items
+
+            rest = await asyncio.gather(*(_bounded(p) for p in range(2, total_pages + 1)))
+            for page_items in rest:
+                if page_items:
+                    items.extend(page_items)
+        return index_lora_manager_items(items)
 
     async def get_lora_manager_catalog(self, *, force_refresh: bool = False) -> dict[str, dict]:
         """Fetch the LoRA Manager listing with TTL cache + singleflight lock + concurrent paging."""
@@ -678,54 +1401,50 @@ class ComfyUIClient:
             if not self._lora_manager_probe_allowed():
                 return {}
 
-            async def _fetch_page(page_num: int) -> tuple[list[dict] | None, int]:
-                resp = await self._request_with_retry(
-                    "GET",
-                    "/api/lm/loras/list",
-                    params={"page": page_num, "page_size": 100, "sort_by": "name"},
-                    attempts=1,
-                    log_errors=False,
-                )
-                if resp is None:
-                    return None, 1
-                try:
-                    data = resp.json()
-                except ValueError:
-                    return None, 1
-                if isinstance(data, dict):
-                    page_items = [x for x in (data.get("items") or data.get("models") or []) if isinstance(x, dict)]
-                    try:
-                        tp = max(1, min(100, int(data.get("total_pages") or 1)))
-                    except (TypeError, ValueError):
-                        tp = 1
-                    return page_items, tp
-                if isinstance(data, list):
-                    return [x for x in data if isinstance(x, dict)], 1
-                return None, 1
-
-            first_items, total_pages = await _fetch_page(1)
-            if first_items is None:
+            indexed = await self._fetch_lm_paginated_catalog("/api/lm/loras/list", "lm_loras")
+            if indexed is None:
                 self._set_lora_manager_available(False)
                 return {}
-            items: list[dict] = list(first_items)
-            if total_pages > 1:
-                sem = asyncio.Semaphore(4)
-
-                async def _bounded(p: int) -> list[dict] | None:
-                    async with sem:
-                        page_items, _ = await _fetch_page(p)
-                        return page_items
-
-                rest = await asyncio.gather(*(_bounded(p) for p in range(2, total_pages + 1)))
-                for page_items in rest:
-                    if page_items:
-                        items.extend(page_items)
-
             self._set_lora_manager_available(True)
-            indexed = index_lora_manager_items(items)
             self._lora_manager_catalog_cache = indexed
             self._lora_manager_catalog_at = time.monotonic()
             return indexed
+
+    async def get_lora_manager_checkpoints(self, *, force_refresh: bool = False) -> dict[str, dict]:
+        """可选读取 LoRA Manager 底模元数据目录（/api/lm/checkpoints/list）。"""
+        if not self.lora_manager_enabled or not self.capabilities.can_try("lm_checkpoints"):
+            return {}
+        ttl = max(30, int(self.cache_ttl or 600))
+        if (
+            not force_refresh
+            and self._lora_manager_checkpoints_cache is not None
+            and (time.monotonic() - self._lora_manager_checkpoints_at) < ttl
+        ):
+            return self._lora_manager_checkpoints_cache
+        indexed = await self._fetch_lm_paginated_catalog("/api/lm/checkpoints/list", "lm_checkpoints")
+        if indexed is None:
+            return {}
+        self._lora_manager_checkpoints_cache = indexed
+        self._lora_manager_checkpoints_at = time.monotonic()
+        return indexed
+
+    async def get_lora_manager_embeddings(self, *, force_refresh: bool = False) -> dict[str, dict]:
+        """可选读取 LoRA Manager Embedding 元数据目录（/api/lm/embeddings/list）。"""
+        if not self.lora_manager_enabled or not self.capabilities.can_try("lm_embeddings"):
+            return {}
+        ttl = max(30, int(self.cache_ttl or 600))
+        if (
+            not force_refresh
+            and self._lora_manager_embeddings_cache is not None
+            and (time.monotonic() - self._lora_manager_embeddings_at) < ttl
+        ):
+            return self._lora_manager_embeddings_cache
+        indexed = await self._fetch_lm_paginated_catalog("/api/lm/embeddings/list", "lm_embeddings")
+        if indexed is None:
+            return {}
+        self._lora_manager_embeddings_cache = indexed
+        self._lora_manager_embeddings_at = time.monotonic()
+        return indexed
 
     async def _fetch_lora_manager_metadata_by_path(self, file_path: str) -> dict | None:
         resp = await self._request_with_retry(
@@ -759,8 +1478,6 @@ class ComfyUIClient:
         ):
             return direct_meta
 
-        # LoRA Manager's /metadata & /model-description require full server file_path rather than
-        # ComfyUI's relative lora_name; resolve full entry & file_path from /api/lm/loras/list.
         catalog_entry: dict | None = None
         if self._lora_manager_available is not False:
             catalog = await self.get_lora_manager_catalog()
@@ -812,7 +1529,7 @@ class ComfyUIClient:
         return None
 
     # ------------------------------------------------------------------
-    # LoRA 触发词：从 safetensors 头部元数据提取，随清单缓存
+    # LoRA 触发词：LoRA Manager → rgthree → safetensors 头部 → Civitai 哈希/名称回退
     # ------------------------------------------------------------------
 
     async def _fetch_lora_trigger_words(
@@ -822,11 +1539,7 @@ class ComfyUIClient:
         *,
         allow_online: bool = True,
     ) -> dict[str, dict]:
-        """同步 LoRA 的触发词、分类、标签和用途信息。
-
-        优先级为 LoRA Manager → safetensors 头部 → Civitai 名称搜索。
-        返回的是裁剪后的 LLM 安全记录，避免把完整 HTML/大对象塞进上下文。
-        """
+        """同步 LoRA 的触发词、分类、标签和用途信息。"""
         sem = asyncio.Semaphore(8)
         online_sem = asyncio.Semaphore(4)
         out: dict[str, dict] = {}
@@ -834,7 +1547,6 @@ class ComfyUIClient:
 
         async def one(name: str) -> None:
             async with sem:
-                # LoRA Manager 的 /list 已经带有 sidecar/Civitai 元数据。
                 manager_meta = None
                 for key in lora_key_variants(name):
                     manager_meta = lora_manager_catalog.get(key)
@@ -846,19 +1558,31 @@ class ComfyUIClient:
                     except Exception as e:
                         logger.warning(f"[ComfyUIDirect] 读取 {name} LoRA Manager 信息失败: {e}")
 
+                # LoRA Manager 不可用或未命中时，尝试零配置 rgthree 侧车回退
+                if manager_meta is None and self.capabilities.can_try("rgthree_loras"):
+                    try:
+                        manager_meta = await self.get_rgthree_lora_info(name)
+                    except Exception as e:
+                        self._meta_debug(f"读取 {name} rgthree 信息失败: {e}")
+
                 manager_info = self.normalize_lora_metadata(manager_meta)
                 trusted_words = list(manager_info.get("trigger_words") or [])
-                # LoRA Manager 通常已经带有 Civitai trainedWords；有触发词时
-                # 不再为同一个文件额外读取 safetensors 头部。
                 if manager_info.get("trigger_words"):
                     manager_info["trusted_trigger_words"] = trusted_words
                     out[name] = manager_info
                     return
 
-                # 先试本地 safetensors 头部，再合并 LoRA Manager 信息。
-                local_info: dict = {}
+                # 读取本地 safetensors 头部（触发词 + 架构 + 哈希）
+                local_info: dict[str, Any] = {}
+                model_hash = ""
                 try:
                     meta = await self.get_model_metadata(name, folders=["loras"])
+                    if isinstance(meta, dict):
+                        model_hash = str(
+                            meta.get("sshs_model_hash")
+                            or meta.get("sshs_legacy_hash")
+                            or ""
+                        ).strip()
                     words, source = self._extract_trigger_words(meta)
                     if source not in {"tag_frequency", "dataset"}:
                         trusted_words = list(dict.fromkeys([*trusted_words, *words]))
@@ -867,20 +1591,45 @@ class ComfyUIClient:
                     base_model = self.normalize_lora_metadata(meta).get("base_model")
                     if base_model:
                         local_info["base_model"] = base_model
+                    if model_hash:
+                        local_info["model_hash"] = model_hash
                 except Exception as e:
                     logger.warning(f"[ComfyUIDirect] 读取 {name} 本地触发词失败: {e}")
 
                 info = self.normalize_lora_metadata(manager_meta, fallback=local_info)
+                if model_hash:
+                    info["model_hash"] = model_hash
                 if info:
                     info["trusted_trigger_words"] = trusted_words
                     out[name] = info
                     if info.get("trigger_words"):
                         return
 
-                # 本地没有 → civitai 在线回退；命中和未命中都做短期缓存。
+                # 本地没有 → Civitai 在线回退（优先按 safetensors 哈希精确查询，再回退文件名搜索）
                 if allow_online and self.civitai_client:
                     try:
-                        # 去掉扩展名，用文件名 stem 搜索
+                        by_hash_fn = getattr(self.civitai_client, "get_civitai_version_by_hash", None)
+                        if model_hash and callable(by_hash_fn):
+                            hash_key = f"hash:{model_hash.casefold()}"
+                            cached_h = self._civitai_lora_cache.get(hash_key)
+                            selected_h: dict | None = None
+                            if cached_h and time.monotonic() - cached_h[0] < CIVITAI_LORA_CACHE_SECONDS:
+                                selected_h = cached_h[1]
+                            else:
+                                async with online_sem:
+                                    ver = await by_hash_fn(model_hash)
+                                if isinstance(ver, dict):
+                                    selected_h = _civitai_version_to_metadata(ver)
+                                self._civitai_lora_cache[hash_key] = (time.monotonic(), selected_h)
+                            if selected_h:
+                                merged_h = self.normalize_lora_metadata(selected_h, fallback=info)
+                                declared = self.normalize_lora_metadata(selected_h).get("trigger_words", [])
+                                merged_h["trusted_trigger_words"] = list(dict.fromkeys([*trusted_words, *declared]))
+                                if model_hash:
+                                    merged_h["model_hash"] = model_hash
+                                out[name] = merged_h
+                                return
+
                         stem = name
                         for ext in MODEL_EXTS:
                             if stem.casefold().endswith(ext):
@@ -890,9 +1639,7 @@ class ComfyUIClient:
                         cached = self._civitai_lora_cache.get(cache_key)
                         if cached and time.monotonic() - cached[0] < CIVITAI_LORA_CACHE_SECONDS:
                             if cached[1]:
-                                out[name] = self.normalize_lora_metadata(
-                                    cached[1], fallback=info
-                                )
+                                out[name] = self.normalize_lora_metadata(cached[1], fallback=info)
                                 declared = self.normalize_lora_metadata(cached[1]).get("trigger_words", [])
                                 out[name]["trusted_trigger_words"] = list(dict.fromkeys([*trusted_words, *declared]))
                             return
@@ -902,13 +1649,14 @@ class ComfyUIClient:
                             )
                         selected: dict | None = None
                         for item in items:
-                            # Search rank alone does not establish that an online
-                            # LoRA matches this local file or model architecture.
                             basename = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
                             versions = [
-                                version for version in item.get("modelVersions") or []
-                                if any(str(f.get("name") or "").casefold() == basename
-                                       for f in version.get("files") or [])
+                                version
+                                for version in item.get("modelVersions") or []
+                                if any(
+                                    str(f.get("name") or "").casefold() == basename
+                                    for f in version.get("files") or []
+                                )
                             ]
                             if not versions:
                                 continue
@@ -922,15 +1670,11 @@ class ComfyUIClient:
                             )
                             if civitai_info:
                                 selected = civitai_item_metadata(item)
-                                out[name] = self.normalize_lora_metadata(
-                                    selected, fallback=info
-                                )
+                                out[name] = self.normalize_lora_metadata(selected, fallback=info)
                                 declared = self.normalize_lora_metadata(selected).get("trigger_words", [])
                                 out[name]["trusted_trigger_words"] = list(dict.fromkeys([*trusted_words, *declared]))
                                 break
-                        self._civitai_lora_cache[cache_key] = (
-                            time.monotonic(), selected
-                        )
+                        self._civitai_lora_cache[cache_key] = (time.monotonic(), selected)
                         if len(self._civitai_lora_cache) > 512:
                             for old_key in list(self._civitai_lora_cache)[:-512]:
                                 self._civitai_lora_cache.pop(old_key, None)
@@ -940,89 +1684,76 @@ class ComfyUIClient:
         await asyncio.gather(*(one(n) for n in lora_names))
         return out
 
+    # ------------------------------------------------------------------
+    # Embeddings, Models, Uploads, Masks & View
+    # ------------------------------------------------------------------
 
     async def get_embeddings(self) -> list[str] | None:
-        """GET /embeddings → 嵌入模型名列表（去扩展名）。
+        """GET /embeddings → 嵌入模型名列表（去扩展名）。"""
+        return await self.transport.get_embeddings()
 
-        某些 ComfyUI 版本/配置下该端点返回空体或非 JSON，
-        直接当作"无 embeddings"处理，不刷 WARN 日志。
-        """
-        resp = await self._request_with_retry(
-            "GET", "/embeddings", attempts=1, log_errors=False
+    async def upload_image(
+        self,
+        filename: str,
+        content: bytes,
+        *,
+        subfolder: str = "",
+        image_type: str = "input",
+        overwrite: bool = True,
+    ) -> tuple[str | None, str | None]:
+        """POST /upload/image：上传图片到 ComfyUI，返回 (引用文件名, 错误)。"""
+        info, err = await self.transport.upload_image(
+            content,
+            filename,
+            subfolder=subfolder,
+            image_type=image_type,
+            overwrite=overwrite,
         )
-        if resp is None:
-            return None
-        try:
-            data = resp.json()
-            if isinstance(data, list):
-                return data
-            return None
-        except ValueError:
-            return None
+        if err or info is None:
+            return None, err or "上传失败"
+        return info["ref"], None
 
-    async def free_memory(self, unload_models: bool = True, free_cache: bool = True) -> bool:
-        """POST /free：卸载模型/清空执行器缓存，释放显存。"""
-        body: dict = {}
-        if unload_models:
-            body["unload_models"] = True
-        if free_cache:
-            body["free_memory"] = True
-        try:
-            resp = await self.client.post("/free", json=body)
-            return resp.status_code == 200
-        except httpx.HTTPError as e:
-            logger.error(f"[ComfyUIDirect] 释放显存失败: {e}")
-            return False
-
-    async def upload_image(self, filename: str, content: bytes) -> tuple[str | None, str | None]:
-        """POST /upload/image：上传图片到 ComfyUI input 目录，返回 (文件名, 错误)。"""
-        mime_type, _ = mimetypes.guess_type(filename)
-        if not mime_type or not mime_type.startswith("image/"):
-            return None, "只允许上传图片文件（png/jpg/jpeg/webp/gif 等）"
-        upload_timeout = httpx.Timeout(
-            max(self.request_timeout, 30.0),
-            connect=min(5.0, self.request_timeout),
+    async def upload_mask(
+        self,
+        filename: str,
+        mask_content: bytes,
+        original_ref: dict[str, Any],
+        *,
+        subfolder: str = "",
+        image_type: str = "input",
+        overwrite: bool = True,
+    ) -> tuple[str | None, str | None]:
+        """POST /upload/mask：上传 RGBA 蒙版并与原图合并 alpha，返回 (引用文件名, 错误)。"""
+        info, err = await self.transport.upload_mask(
+            mask_content,
+            filename,
+            original_ref,
+            subfolder=subfolder,
+            image_type=image_type,
+            overwrite=overwrite,
         )
-        try:
-            resp = await self.client.post(
-                "/upload/image",
-                files={"image": (filename, content, mime_type)},
-                data={"overwrite": "true"},
-                timeout=upload_timeout,
-            )
-        except httpx.HTTPError as e:
-            logger.error(f"[ComfyUIDirect] 上传图片失败: {e}")
-            return None, f"上传失败：{e}"
-        if resp.status_code != 200:
-            return None, f"ComfyUI 返回 HTTP {resp.status_code}"
-        try:
-            data = resp.json()
-        except ValueError:
-            return None, "ComfyUI 响应格式异常"
-        name = data.get("name") or data.get("subfolder")
-        if not name:
-            return None, "ComfyUI 未返回文件名"
-        return name, None
+        if err or info is None:
+            return None, err or "上传蒙版失败"
+        return info["ref"], None
 
     async def list_models_folder(self, folder: str) -> list[str] | None:
         """按 ComfyUI 注册分类列文件。新版分类返回 404 时回退旧名。"""
         key = folder.casefold()
         canonical = _LEGACY_MODEL_FOLDERS.get(key, key)
-        legacy = next((old for old, current in _LEGACY_MODEL_FOLDERS.items() if current == canonical), None)
+        legacy = next(
+            (old for old, current in _LEGACY_MODEL_FOLDERS.items() if current == canonical),
+            None,
+        )
         candidates = (canonical, legacy) if legacy else tuple(dict.fromkeys((folder, key)))
+        data: list[Any] | None = None
         for category in candidates:
-            resp = await self._request_with_retry(
-                "GET", f"/models/{quote(category, safe='')}", allow_not_found=True, label=f"列模型 {category}"
-            )
-            if resp is None:
+            fetched, code = await self.transport.get_models_folder(category)
+            if code == 0:
                 return None
-            if resp.status_code != 404:
+            if code != 404:
+                data = fetched
                 break
         else:
-            return None
-        try:
-            data = resp.json()
-        except ValueError:
             return None
         if not isinstance(data, list):
             return None
@@ -1033,28 +1764,15 @@ class ComfyUIClient:
                 out.append(name)
         return out
 
-    async def interrupt(self, prompt_id: str | None = None) -> bool:
-        """POST /interrupt：带 prompt_id 时定向中断该任务（新版），否则全局中断。"""
-        try:
-            resp = await self.client.post(
-                "/interrupt",
-                json={"prompt_id": prompt_id} if prompt_id else {},
-            )
-            return resp.status_code == 200
-        except httpx.HTTPError as e:
-            logger.error(f"[ComfyUIDirect] 中断请求失败: {e}")
-            return False
-
-    async def delete_queue_items(self, prompt_ids: list[str]) -> bool:
-        """POST /queue {"delete": [...]}：从待执行队列移除任务（对运行中任务无效）。"""
-        if not prompt_ids:
-            return True
-        try:
-            resp = await self.client.post("/queue", json={"delete": prompt_ids})
-            return resp.status_code == 200
-        except httpx.HTTPError as e:
-            logger.error(f"[ComfyUIDirect] 移除队列任务失败: {e}")
-            return False
+    async def list_experiment_models(self, folder: str) -> list[dict[str, Any]] | None:
+        """可选调用 GET /api/experiment/models/{folder} 获取文件大小/修改时间元数据。"""
+        if not self.capabilities.can_try("experiment_models"):
+            return None
+        data, code = await self.transport.get_experiment_models(folder)
+        self.capabilities.mark_from_status("experiment_models", code)
+        if code != 200 or not isinstance(data, list):
+            return None
+        return [item for item in data if isinstance(item, dict) and item.get("name")]
 
     async def download_image(
         self,
@@ -1062,30 +1780,43 @@ class ComfyUIClient:
         subfolder: str = "",
         preview: str | None = None,
         image_type: str = "output",
+        *,
+        channel: str | None = None,
     ) -> bytes | None:
-        """从 ComfyUI /view 下载图片（GET 幂等，ZeroTier 抽风时自动重试）。
-
-        preview 形如 "webp;80" / "jpeg;80"：让服务端重编码预览；None 返回原图。
-        """
-        params: dict = {"filename": filename, "type": image_type}
-        if subfolder:
-            params["subfolder"] = subfolder
-        if preview:
-            params["preview"] = preview
-        resp = await self._request_with_retry(
-            "GET",
-            "/view",
-            params=params,
-            timeout=max(self.request_timeout, 30.0),
-            label=f"下载 {filename}",
+        """从 ComfyUI /view 下载图片（支持 preview='webp;75' 与 channel='a'|'rgb'）。"""
+        return await self.transport.view_file(
+            filename,
+            subfolder=subfolder,
+            image_type=image_type,
+            preview=preview,
+            channel=channel,
         )
-        if resp is None:
-            return None
-        return resp.content
 
     # ------------------------------------------------------------------
-    # 模型/LoRA/CLIP 资源清单：自动同步 + 本地缓存
+    # 模型/LoRA/CLIP 资源清单：自动同步 + 本地缓存（schema_version = 6）
     # ------------------------------------------------------------------
+
+    def _migrate_cache_record(self, data: dict) -> dict:
+        """平滑迁移旧版 lora_metadata_v3/v4/v5 磁盘缓存到统一 schema_version=6。"""
+        if data.get("schema_version") == CACHE_SCHEMA_VERSION:
+            return data
+        migrated = dict(data)
+        migrated["schema_version"] = CACHE_SCHEMA_VERSION
+        full_ready = bool(
+            migrated.get("lora_metadata_full")
+            or migrated.get("lora_metadata_v4")
+            or migrated.get("lora_metadata_v3")
+        )
+        catalog_ready = bool(
+            migrated.get("lora_catalog_ready")
+            or migrated.get("lora_metadata_v5")
+            or full_ready
+        )
+        migrated["lora_metadata_full"] = full_ready
+        migrated["lora_catalog_ready"] = catalog_ready
+        # 保留 lora_metadata_v4 字段供存量测试兼容读取
+        migrated["lora_metadata_v4"] = full_ready
+        return migrated
 
     def _load_cache(self) -> dict | None:
         if not self.cache_file:
@@ -1099,6 +1830,7 @@ class ComfyUIClient:
                 return self._memory_cache
             data = json.loads(self.cache_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("resources"), dict):
+                data = self._migrate_cache_record(data)
                 self._memory_cache, self._cache_stamp = data, stamp
                 return data
             return self._memory_cache
@@ -1106,6 +1838,12 @@ class ComfyUIClient:
             logger.warning(f"[ComfyUIDirect] 读取模型缓存失败: {e}")
             return self._memory_cache
 
+    def get_cached_resources(self) -> dict[str, Any]:
+        """公开只读缓存访问器（供 prompt_context 等模块替代直接访问 _memory_cache）。"""
+        cached = self._load_cache()
+        if isinstance(cached, dict) and isinstance(cached.get("resources"), dict):
+            return copy.deepcopy(cached["resources"])
+        return {}
 
     def folder_only_catalog(self) -> bool:
         return (self._load_cache() or {}).get("from_node_catalog") is False
@@ -1116,12 +1854,12 @@ class ComfyUIClient:
         return (cached.get("resources") or {}).get("model_meta") or {}
 
     def _save_cache(self, data: dict) -> None:
+        data = self._migrate_cache_record(data)
         self._memory_cache = data
         if not self.cache_file:
             return
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
-            # 原子写：先写临时文件再 rename，避免并发预热/查询时写坏缓存
             tmp = self.cache_file.with_name(self.cache_file.name + ".tmp")
             tmp.write_text(
                 json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -1132,13 +1870,8 @@ class ComfyUIClient:
         except OSError as e:
             logger.warning(f"[ComfyUIDirect] 写入模型缓存失败: {e}")
 
-
     async def _fetch_resources(self) -> dict | None:
-        """从 ComfyUI 拉取最新资源清单；任何失败（含空响应/超时）返回 None。
-
-        单独包裹：即使某个端点异常（如 /embeddings 空响应），也不允许把异常
-        抛出到工具调用层——宁可回退缓存。
-        """
+        """从 ComfyUI 拉取最新资源清单；任何失败（含空响应/超时）返回 None。"""
         try:
             obj = await self.get_object_info()
             if not obj:
@@ -1150,7 +1883,6 @@ class ComfyUIClient:
             except Exception as e:
                 logger.warning(f"[ComfyUIDirect] 获取 embeddings 失败，忽略: {e}")
                 resources["embeddings"] = []
-            # LoRA 触发词：读 safetensors 头部元数据，失败不阻塞清单
             try:
                 lora_manager_catalog = await self.get_lora_manager_catalog()
                 resources["lora_meta"] = await self._fetch_lora_trigger_words(
@@ -1177,32 +1909,24 @@ class ComfyUIClient:
     async def list_resources(
         self, force_refresh: bool = False
     ) -> tuple[dict[str, list[str]], bool]:
-        """返回 (资源清单, 是否来自缓存)。
-
-        未过期且非强制刷新时直接用缓存；过期则重新从 ComfyUI 同步；
-        ComfyUI 离线时回退本地缓存，保证清单不因本机关机而丢失。
-        """
+        """返回 (资源清单, 是否来自缓存)。"""
         previous = self._load_cache()
         resources = await self.generation_resources(force_refresh)
         task = self._metadata_task
         if task is not None and not task.done():
             await asyncio.shield(task)
         cached = self._load_cache()
-        if cached and (not cached.get("lora_metadata_v4") or not cached.get("lora_metadata_v5")):
+        if cached and (not cached.get("lora_metadata_full") or not cached.get("lora_catalog_ready")):
             if self._full_metadata_task is None or self._full_metadata_task.done():
                 self._full_metadata_task = asyncio.create_task(self._enrich_catalog(full=True))
             await asyncio.shield(self._full_metadata_task)
         cached = self._load_cache()
         return copy.deepcopy(cached["resources"]) if cached else resources, bool(previous and not force_refresh)
 
-
     async def warm_up_cache(self) -> None:
-        """插件加载时后台预热资源清单（自动同步）。
-
-        先走轻量 /models/* 目录秒级就绪，再在后台无截断拉取一次 /object_info 供 PNG 元数据复用；
-        ComfyUI 刚启动时尚未就绪时最多重试 3 次。
-        """
+        """插件加载时后台预热能力探测与资源清单（绝不阻塞生成）。"""
         for attempt in range(1, 4):
+            await self.probe_capabilities()
             resources = await self.generation_resources(prefer_folders=True)
             if resources.get("unet_name") or resources.get("lora_name"):
                 if not self._closed and self._object_info is None:
@@ -1212,6 +1936,12 @@ class ComfyUIClient:
                 await asyncio.sleep(8)
         logger.warning("[ComfyUIDirect] 预热资源清单失败（3 次尝试后放弃，将按需同步）")
 
+    # ------------------------------------------------------------------
+    # WebSocket Events & Execution Waiting
+    # ------------------------------------------------------------------
+
+    def _on_events_reconnect(self) -> None:
+        self.capabilities.reset()
 
     def start_events(self):
         if not getattr(self, "events_enabled", False) or getattr(self, "_closed", False):
@@ -1220,12 +1950,46 @@ class ComfyUIClient:
             getattr(self._events, "task", None) is not None and self._events.task.done()
         ):
             from .events import ExecutionEvents
-            self._events = ExecutionEvents(self.base_url, self.request_timeout)
+
+            supports_preview = (
+                self.capabilities.supports_preview_metadata
+                if self.capabilities.probed
+                else True
+            )
+            self._events = ExecutionEvents(
+                self.base_url,
+                self.request_timeout,
+                supports_preview_metadata=supports_preview,
+                on_reconnect=self._on_events_reconnect,
+            )
         return self._events
 
     def execution_progress(self, prompt_id: str) -> dict:
         events = getattr(self, "_events", None)
         return dict(events.states.get(prompt_id, {})) if events is not None else {}
+
+    def get_execution_snapshot(self, prompt_id: str) -> dict[str, Any]:
+        """返回某任务的标准化实时执行快照（含多节点 progress_state、耗时、错误分类、输出等）。"""
+        events = getattr(self, "_events", None)
+        if events is None:
+            return {}
+        if hasattr(events, "get_snapshot"):
+            return events.get_snapshot(prompt_id)
+        return dict(events.states.get(prompt_id, {}))
+
+    def get_execution_preview(self, prompt_id: str) -> tuple[bytes, dict[str, Any]] | None:
+        """返回某任务最新缓存的实时预览帧 (bytes, meta)。"""
+        events = getattr(self, "_events", None)
+        if events is None or not hasattr(events, "get_preview"):
+            return None
+        return events.get_preview(prompt_id)
+
+    def get_crystools_stats(self) -> dict[str, Any] | None:
+        """返回最近被动捕获的 Crystools GPU/CPU 遥测快照。"""
+        events = getattr(self, "_events", None)
+        if events is None or not hasattr(events, "get_crystools_stats"):
+            return None
+        return events.get_crystools_stats()
 
     def wake_prompt(self, prompt_id: str) -> None:
         events = getattr(self, "_events", None)
@@ -1250,26 +2014,39 @@ class ComfyUIClient:
                     return None, f"等待中断，插件连接已关闭。任务可能仍在执行。prompt_id: {prompt_id}，可继续查询该任务。"
                 state = self.execution_progress(prompt_id)
                 if state.get("event") in {"execution_error", "execution_interrupted"}:
-                    return {"status": {"status_str": "error", "messages": [[state["event"], state]]}, "outputs": {}}, None
+                    return {
+                        "status": {"status_str": "error", "messages": [[state["event"], state]]},
+                        "outputs": {},
+                    }, None
                 request_budget = min(self.request_timeout, remaining)
                 request_timed_out = False
                 try:
                     if events is None:
                         entry = await asyncio.wait_for(self.get_history_entry(prompt_id), request_budget)
                     else:
-                        # 限制整轮查询（含 HTTP 重试），并允许 WS execution_error 立即打断卡住的 HTTP 请求。
-                        request = asyncio.create_task(asyncio.wait_for(self.get_history_entry(prompt_id), request_budget))
+                        request = asyncio.create_task(
+                            asyncio.wait_for(self.get_history_entry(prompt_id), request_budget)
+                        )
                         signal = asyncio.create_task(events.wait(prompt_id, remaining))
                         try:
-                            done, _ = await asyncio.wait({request, signal}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+                            done, _ = await asyncio.wait(
+                                {request, signal},
+                                timeout=remaining,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
                             if cancel_check is not None and cancel_check():
                                 return None, f"等待已取消。prompt_id: {prompt_id}"
                             state = self.execution_progress(prompt_id)
                             if state.get("event") in {"execution_error", "execution_interrupted"}:
-                                return {"status": {"status_str": "error", "messages": [[state["event"], state]]}, "outputs": {}}, None
+                                return {
+                                    "status": {"status_str": "error", "messages": [[state["event"], state]]},
+                                    "outputs": {},
+                                }, None
                             if not done:
                                 break
-                            entry = await asyncio.wait_for(request, max(0.001, deadline - time.monotonic()))
+                            entry = await asyncio.wait_for(
+                                request, max(0.001, deadline - time.monotonic())
+                            )
                         finally:
                             for task in (request, signal):
                                 if not task.done():
@@ -1289,7 +2066,6 @@ class ComfyUIClient:
                 if request_timed_out or state.get("event") == "execution_success":
                     interval = min(0.2, remaining)
                 elif events is not None and getattr(events, "connected", False):
-                    # WebSocket 已连接：长保底间隔等待实时终态推送，彻底消除每 2s 无效 HTTP 轮询
                     interval = min(15.0, remaining)
                 else:
                     interval = min(2.0, remaining)
@@ -1302,10 +2078,36 @@ class ComfyUIClient:
                 events.forget(prompt_id)
         return None, f"等待超时（{budget:g}s），任务可能仍在排队或执行。prompt_id: {prompt_id}，可继续查询该任务。"
 
+    # ------------------------------------------------------------------
+    # Resource Snapshots (with separated diffusion_models / checkpoints provenance)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_model_sources_from_object_info(obj: dict) -> tuple[dict[str, str], list[str], list[str]]:
+        sources: dict[str, str] = {}
+        diff_models: list[str] = []
+        ckpts: list[str] = []
+        unet_node = obj.get("UNETLoader")
+        if isinstance(unet_node, dict):
+            req = (unet_node.get("input") or {}).get("required") or {}
+            for name in extract_combo_options(req.get("unet_name")):
+                if isinstance(name, str) and name:
+                    sources.setdefault(name, "diffusion_models")
+                    if name not in diff_models:
+                        diff_models.append(name)
+        for ckpt_cls in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            node = obj.get(ckpt_cls)
+            if isinstance(node, dict):
+                req = (node.get("input") or {}).get("required") or {}
+                for name in extract_combo_options(req.get("ckpt_name")):
+                    if isinstance(name, str) and name:
+                        sources.setdefault(name, "checkpoints")
+                        if name not in ckpts:
+                            ckpts.append(name)
+        return sources, diff_models, ckpts
+
     async def _node_resource_snapshot(self, *, force_refresh: bool = False) -> tuple[dict, set[str]] | None:
         """从加载节点读取目录，包括自定义节点提供的资源。"""
-        # 已知该 ComfyUI 的 /object_info 很慢（如数千节点耗时 15-30s），或后台已有 /object_info 在途时，
-        # 直接返回 None 让 generation_resources 走 0.03s 的 /models/* 分类接口，避免阻塞或重复轰炸服务端事件循环。
         if (
             self._object_info_lock.locked()
             or time.monotonic() < getattr(self, "_object_info_slow_until", 0.0)
@@ -1319,36 +2121,61 @@ class ComfyUIClient:
         except TimeoutError:
             self._object_info_slow_until = time.monotonic() + 300.0
             obj = None
-        return node_resource_snapshot(obj) if obj else None
+        if not obj:
+            return None
+        resources, available = node_resource_snapshot(obj)
+        sources, diff_models, ckpts = self._extract_model_sources_from_object_info(obj)
+        if sources:
+            resources["model_sources"] = sources
+            resources["diffusion_models"] = diff_models
+            resources["checkpoints"] = ckpts
+        return resources, available
 
     async def _folder_resource_snapshot(self) -> tuple[dict, set[str]] | None:
-        """仅读模型分类接口，无需加载全量节点定义。"""
+        """仅读模型分类接口，无需加载全量节点定义，同时保留 diffusion_models / checkpoints 来源区分。"""
         deadline = min(self.request_timeout, 5.0)
-        folders = {
-            "diffusion_models": "unet_name",
-            "checkpoints": "unet_name",
-            "loras": "lora_name",
-            "text_encoders": "clip_name",
-            "vae": "vae_name",
-        }
+        folders = (
+            ("diffusion_models", "unet_name"),
+            ("checkpoints", "unet_name"),
+            ("loras", "lora_name"),
+            ("text_encoders", "clip_name"),
+            ("vae", "vae_name"),
+        )
 
-        async def folder_files(folder):
+        async def folder_files(folder: str):
             try:
                 async with asyncio.timeout(deadline):
                     return await self.list_models_folder(folder)
             except TimeoutError:
                 return None
 
-        listings = await asyncio.gather(*(folder_files(folder) for folder in folders))
-        resources = {field: [] for field in folders.values()}
-        available = set()
-        for field, names in zip(folders.values(), listings):
+        listings = await asyncio.gather(*(folder_files(folder) for folder, _ in folders))
+        resources: dict[str, Any] = {
+            "unet_name": [],
+            "lora_name": [],
+            "clip_name": [],
+            "vae_name": [],
+            "diffusion_models": [],
+            "checkpoints": [],
+            "model_sources": {},
+        }
+        available: set[str] = set()
+        for (folder, field), names in zip(folders, listings):
             if names is not None:
                 resources[field].extend(names)
                 available.add(field)
+                if folder in {"diffusion_models", "checkpoints"}:
+                    resources[folder] = list(names)
+                    for name in names:
+                        resources["model_sources"].setdefault(name, folder)
         return (resources, available) if available else None
 
-    async def generation_resources(self, force_refresh: bool = False, *, prefer_folders: bool = False) -> dict:
+    async def generation_resources(
+        self,
+        force_refresh: bool = False,
+        *,
+        prefer_folders: bool = False,
+    ) -> dict:
         """Fast catalog for generation; full LoRA enrichment never holds this lock."""
         async with self._resource_lock:
             cached = self._load_cache()
@@ -1356,13 +2183,19 @@ class ComfyUIClient:
             old_models = previous.get("unet_name") or []
             unique_models = model_names(old_models)
             has_model_aliases = len(old_models) != len(unique_models)
-            fresh = (not force_refresh and not has_model_aliases and cached and self.cache_ttl > 0
-                     and time.time() - cached.get("fetched_at", 0) < self.cache_ttl)
+            fresh = (
+                not force_refresh
+                and not has_model_aliases
+                and cached
+                and self.cache_ttl > 0
+                and time.time() - cached.get("fetched_at", 0) < self.cache_ttl
+            )
             if not fresh:
                 if force_refresh:
-                    # 显式刷新时一并失效 LoRA Manager 内存目录缓存，避免刚加入的新 LoRA 查不到 base_model 元数据
                     self._lora_manager_catalog_cache = None
                     self._lora_manager_catalog_at = 0.0
+                    self._lora_manager_checkpoints_cache = None
+                    self._lora_manager_embeddings_cache = None
                 direct = prefer_folders and not cached
                 if direct:
                     snapshot = await self._folder_resource_snapshot()
@@ -1376,36 +2209,60 @@ class ComfyUIClient:
                         snapshot = await self._folder_resource_snapshot()
                 if snapshot is not None:
                     resources, available = snapshot
-                    # 缺失的目录沿用缓存，明确返回空列表的目录应当清空。
-                    for field in resources:
+                    for field in ("unet_name", "lora_name", "clip_name", "vae_name"):
                         if field not in available and field in previous:
                             resources[field] = copy.deepcopy(previous[field])
+                    if "unet_name" not in available:
+                        for extra_key in ("model_sources", "diffusion_models", "checkpoints"):
+                            if extra_key in previous and extra_key not in resources:
+                                resources[extra_key] = copy.deepcopy(previous[extra_key])
                     resources["embeddings"] = previous.get("embeddings", [])
                     resources["unet_name"] = model_names(resources["unet_name"])
-                    resources["model_meta"] = model_metadata(previous.get("model_meta", {}), resources["unet_name"])
-                    resources["lora_meta"] = {name: info for name, info in previous.get("lora_meta", {}).items()
-                                              if name in resources.get("lora_name", [])}
+                    resources["model_meta"] = model_metadata(
+                        previous.get("model_meta", {}), resources["unet_name"]
+                    )
+                    resources["lora_meta"] = {
+                        name: info
+                        for name, info in previous.get("lora_meta", {}).items()
+                        if name in resources.get("lora_name", [])
+                    }
                     same_loras = set(resources["lora_name"]) == set(previous.get("lora_name") or [])
                     refresh_loras = "lora_name" in available
                     retain_enrichment = same_loras and not (force_refresh and refresh_loras)
+                    prev_full = bool((cached or {}).get("lora_metadata_full") or (cached or {}).get("lora_metadata_v4"))
+                    prev_cat = bool((cached or {}).get("lora_catalog_ready"))
+                    full_flag = bool(retain_enrichment and prev_full)
+                    cat_flag = bool(retain_enrichment and not refresh_loras and prev_cat)
                     cached = {
-                        **(cached or {}), "fetched_at": time.time(), "resources": resources,
+                        **(cached or {}),
+                        "schema_version": CACHE_SCHEMA_VERSION,
+                        "fetched_at": time.time(),
+                        "resources": resources,
                         "from_node_catalog": from_node_catalog,
-                        "lora_metadata_v3": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_metadata_v3")),
-                        "lora_metadata_v4": bool(retain_enrichment and (cached or {}).get("lora_metadata_v4")),
-                        "lora_metadata_v5": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_metadata_v5")),
-                        "lora_catalog_ready": bool(retain_enrichment and not refresh_loras and (cached or {}).get("lora_catalog_ready")),
+                        "lora_metadata_full": full_flag,
+                        "lora_catalog_ready": cat_flag,
+                        "lora_metadata_v4": full_flag,
                     }
                     self._save_cache(cached)
                 elif has_model_aliases:
-                    # 离线时也不返回重复候选，保留库中最先记录的拼写。
                     cached = copy.deepcopy(cached)
                     cached["resources"]["unet_name"] = unique_models
-                    cached["resources"]["model_meta"] = model_metadata(previous.get("model_meta", {}), unique_models)
+                    cached["resources"]["model_meta"] = model_metadata(
+                        previous.get("model_meta", {}), unique_models
+                    )
                     self._save_cache(cached)
-            resources = copy.deepcopy((cached or {}).get("resources", {
-                "unet_name": [], "lora_name": [], "clip_name": [], "vae_name": [], "lora_meta": {},
-            }))
+            resources = copy.deepcopy(
+                (cached or {}).get(
+                    "resources",
+                    {
+                        "unet_name": [],
+                        "lora_name": [],
+                        "clip_name": [],
+                        "vae_name": [],
+                        "lora_meta": {},
+                    },
+                )
+            )
         self._start_metadata_refresh()
         return resources
 
@@ -1414,8 +2271,7 @@ class ComfyUIClient:
         if (
             self._closed
             or not cached
-            or (cached.get("lora_metadata_v3") is True and cached.get("lora_metadata_v5") is True)
-            or (cached.get("lora_catalog_ready") and cached.get("lora_metadata_v5") is True)
+            or (cached.get("lora_catalog_ready") and cached.get("schema_version") == CACHE_SCHEMA_VERSION)
         ):
             return
         if self._metadata_task is None or self._metadata_task.done():
@@ -1436,6 +2292,12 @@ class ComfyUIClient:
                     raw = next((catalog[key] for key in lora_key_variants(name) if key in catalog), None)
                     if raw:
                         metadata[name] = raw
+
+            # 可选：若 LoRA Manager 可用，顺带拉取底模元数据（不阻塞/失败静默）
+            ckpt_catalog: dict[str, dict] = {}
+            if self._lora_manager_available is True:
+                ckpt_catalog = await self.get_lora_manager_checkpoints()
+
             embeddings = await self.get_embeddings()
             async with self._resource_lock:
                 current = self._load_cache()
@@ -1444,45 +2306,67 @@ class ComfyUIClient:
                     merged = updated["resources"].setdefault("lora_meta", {})
                     for name, info in metadata.items():
                         if not full:
-                            # 按最新缓存补缺字段，保留目录请求期间按需读出的可信元数据。
                             previous = merged.get(name, {})
                             trusted = self.normalize_lora_metadata(info).get("trigger_words") or []
                             info = self.normalize_lora_metadata(info, fallback=previous)
                             if trusted or "trusted_trigger_words" in previous:
-                                info["trusted_trigger_words"] = list(dict.fromkeys(
-                                    list(previous.get("trusted_trigger_words") or []) + trusted))
+                                info["trusted_trigger_words"] = list(
+                                    dict.fromkeys(
+                                        list(previous.get("trusted_trigger_words") or []) + trusted
+                                    )
+                                )
                         merged[name] = {**merged.get(name, {}), **info}
+                    if ckpt_catalog:
+                        model_meta = updated["resources"].setdefault("model_meta", {})
+                        for mname in updated["resources"].get("unet_name", []):
+                            raw_m = next(
+                                (ckpt_catalog[k] for k in lora_key_variants(mname) if k in ckpt_catalog),
+                                None,
+                            )
+                            if raw_m:
+                                norm_m = self.normalize_lora_metadata(raw_m, fallback=model_meta.get(mname))
+                                if norm_m:
+                                    model_meta[mname] = {**model_meta.get(mname, {}), **norm_m}
                     if embeddings is not None:
                         updated["resources"]["embeddings"] = embeddings
-                    updated["lora_metadata_v3"] = full
-                    updated["lora_metadata_v4"] = full or bool(updated.get("lora_metadata_v4"))
-                    updated["lora_metadata_v5"] = True
+                    full_flag = full or bool(updated.get("lora_metadata_full") or updated.get("lora_metadata_v4"))
+                    updated["schema_version"] = CACHE_SCHEMA_VERSION
+                    updated["lora_metadata_full"] = full_flag
+                    updated["lora_metadata_v4"] = full_flag
                     updated["lora_catalog_ready"] = True
                     self._save_cache(updated)
         except Exception as e:
             logger.warning(f"[ComfyUIDirect] 后台资源补全失败: {e}")
 
     async def selected_lora_metadata(
-        self, resources: dict, names: list[str], require_trusted: bool = False, *, allow_online: bool = True
+        self,
+        resources: dict,
+        names: list[str],
+        require_trusted: bool = False,
+        *,
+        allow_online: bool = True,
     ) -> dict:
         """Enrich only selected files for compatibility checks/known triggers."""
         if not allow_online:
-            # 单文件接口与目录接口提供的字段可能不同，先复用本机目录侧车。
             catalog = (await self.catalog_resources()).get("lora_meta") or {}
             available = resources.setdefault("lora_meta", {})
             for name in names:
                 if name in catalog:
                     available[name] = {**catalog[name], **available.get(name, {})}
-        missing = [name for name in names if not (resources.get("lora_meta") or {}).get(name)
-                   or (require_trusted and "trusted_trigger_words" not in resources["lora_meta"][name])]
+        missing = [
+            name
+            for name in names
+            if not (resources.get("lora_meta") or {}).get(name)
+            or (require_trusted and "trusted_trigger_words" not in resources["lora_meta"][name])
+        ]
         if missing:
-            # 复用已就绪的内存目录快照，不阻塞等待后台 _enrich_catalog()；若单个 LoRA 仍需目录则由 get_lora_manager_catalog 的 singleflight 锁去重
             lm_catalog = (
                 self._lora_manager_catalog_cache
                 if (
                     self.lora_manager_enabled
                     and self._lora_manager_catalog_cache is not None
-                    and (time.monotonic() - self._lora_manager_catalog_at) < max(30, int(self.cache_ttl or 600))
+                    and (time.monotonic() - self._lora_manager_catalog_at)
+                    < max(30, int(self.cache_ttl or 600))
                 )
                 else None
             )

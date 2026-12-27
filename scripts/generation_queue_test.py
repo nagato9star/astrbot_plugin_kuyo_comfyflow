@@ -650,18 +650,21 @@ async def entrypoints(root):
         profiles=profiles,
     )
     recipe = ComfyuiRecipeDrawTool(draw_tool=draw, store=queue.store, families=families)
-    assert "已加入生成队列" in await draw.call(
+    draw_res = json.loads(await draw.call(
         wrapped, model_family="demo", prompt="cat", save_as="new recipe"
-    )
-    assert "已加入生成队列" in await recipe.call(wrapped, prompt="dog", recipe="saved")
+    ))
+    assert draw_res["ok"] is True and draw_res["state"] == "queued", draw_res
+    recipe_res = json.loads(await recipe.call(wrapped, prompt="dog", recipe="saved"))
+    assert recipe_res["ok"] is True and recipe_res["state"] == "queued", recipe_res
     builder.save_template("legacy-mini", workflow)
     queue.store.save({
         "name": "legacy saved", "workflow": "legacy-mini",
         "slots": detect_slots(workflow), "defaults": {"steps": 9},
     })
-    assert "已加入生成队列" in await recipe.call(
+    legacy_res = json.loads(await recipe.call(
         wrapped, prompt="legacy recipe", recipe="legacy saved"
-    )
+    ))
+    assert legacy_res["ok"] is True and legacy_res["state"] == "queued", legacy_res
     edit_workflow = {
         "1": {"class_type": "LoadImage", "inputs": {"image": "old.png"}},
         "2": {
@@ -698,7 +701,8 @@ async def entrypoints(root):
         profiles=profiles,
     )
     receipt = await edit.call(wrapped, edit_workflow="edit", prompt="change sky")
-    assert "已加入生成队列" in receipt, receipt
+    edit_env = json.loads(receipt)
+    assert edit_env["ok"] is True and edit_env["state"] == "queued", receipt
     assert client.uploads and not context.sent
     job_tool = ComfyuiJobTool(client=client, shared=shared)
     assert "C000004" in await job_tool.call(wrapped, action="status", include_ids=True)

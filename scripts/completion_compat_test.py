@@ -307,7 +307,10 @@ async def run(root, outputpro):
                 wrapped = type("Wrapper", (), {"context": type("Inner", (), {"event": origin})()})()
                 hidden = await job_tool.call(wrapped, action="status")
                 shown = await job_tool.call(wrapped, action="status", include_ids=True)
-                assert "task_id=C000001" in hidden and "prompt_id=pid-1" in hidden and INTERNAL_ID_NOTICE in hidden
+                parsed_status = json.loads(hidden)
+                assert parsed_status.get("ok") is True
+                item_data = parsed_status.get("item") or {}
+                assert item_data.get("task_id") == "C000001" and item_data.get("prompt_id") == "pid-1"
                 assert hidden == shown
                 assert "include_ids" not in job_tool.parameters["properties"]
                 assert "C000001" in queue.describe(job) and "pid-1" in queue.describe(job)

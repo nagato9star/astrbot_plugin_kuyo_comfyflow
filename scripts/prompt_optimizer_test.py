@@ -5,6 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+
+try:
+    import pytest
+
+    pytestmark = pytest.mark.asyncio
+except ImportError:
+    pass
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -208,10 +215,12 @@ async def test_optimize_direct_cloud_api_and_tool():
                 model_family="anima",
                 trigger_words="femme soeur",
             )
-            assert "【提示词优化结果】" in text_out
-            assert "silver hair" in text_out
-            assert "请先审阅以上优化结果" in text_out
-            assert "本地二次元词库命中" in text_out
+            opt_env = json.loads(text_out)
+            assert opt_env["ok"] is True and opt_env["kind"] == "prompt_optimize"
+            assert "silver hair" in opt_env["item"]["positive"]
+            assert "审阅" in str(opt_env.get("hint") or "")
+            ctx_inj = opt_env["item"].get("context_injected") or {}
+            assert ctx_inj.get("rag_hits") or ctx_inj.get("rag_status")
 
             assert "Prompt Craft" in seen_bodies[-1]["messages"][0]["content"]
 
@@ -371,8 +380,13 @@ async def test_rich_injection_and_kb_mirror_autobuild():
             assert "Workflow Built-in LoRA" in user_msg and "moss_sft_turbo_v1_comfy_fused_qkv" in user_msg
             assert "Requested Active LoRA" in user_msg and "@cool color" in user_msg and "delicate stocking fiber texture" in user_msg
             assert "komeiji_koishi" in user_msg and "third eye is closed" in user_msg and "而非长在额头上" in user_msg
-            assert "已注入上下文：" in out and "家族指南(moss)" in out and "工作流(moss_turbo:moss_base_turbo_v1_int8_convrot.safetensors)" in out
-            assert "角色参考(komeiji_koishi)" in out
+            out_env = json.loads(out)
+            assert out_env["ok"] is True and out_env["kind"] == "prompt_optimize"
+            assert out_env["item"].get("engine") == "moss"
+            inj = out_env["item"].get("context_injected") or {}
+            assert inj.get("guide") is True
+            assert inj.get("workflow") == "moss_turbo" and "moss_base_turbo_v1_int8_convrot.safetensors" in str(inj.get("base_model") or "")
+            assert "komeiji_koishi" in (inj.get("characters") or [])
         finally:
             await client.close()
             await comfy_client.close()

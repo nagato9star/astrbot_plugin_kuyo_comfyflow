@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -119,19 +120,133 @@ class RecipeStore:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self._warned_missing: set[str] = set()
         self._file_cache: dict[str, tuple[int, int, dict]] = {}
+        self._list_cache_sig: tuple[tuple[str, int, int], ...] | None = None
+        self._list_cache_rows: list[dict] = []
+
+    def _invalidate_list_cache(self) -> None:
+        self._list_cache_sig = None
+        self._list_cache_rows = []
 
     def path_for(self, recipe_id: str) -> Path:
         rid = slugify(recipe_id)
         return self.recipe_dir / f"{rid}.json"
 
     def list(self) -> list[dict]:
+        entries: list[tuple[str, int, int, Path]] = []
+        try:
+            with os.scandir(self.recipe_dir) as it:
+                for entry in it:
+                    if not entry.name.endswith(".json") or not entry.is_file():
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    entries.append((entry.name, st.st_mtime_ns, st.st_size, Path(entry.path)))
+        except OSError:
+            return []
+        entries.sort(key=lambda item: item[0])
+        sig = tuple((name, mtime, size) for name, mtime, size, _ in entries)
+        if self._list_cache_sig == sig:
+            return [
+                {**row, "loras": list(row.get("loras") or [])}
+                for row in self._list_cache_rows
+            ]
         rows = []
-        for path in sorted(self.recipe_dir.glob("*.json")):
+        for _, _, _, path in entries:
             data = self._load(path)
             if not isinstance(data, dict):
                 continue
             rows.append(self._public(data, path.stem))
+        self._list_cache_sig = sig
+        self._list_cache_rows = [
+            {**row, "loras": list(row.get("loras") or [])}
+            for row in rows
+        ]
         return rows
+
+    def search_recipes(
+        self,
+        query: str = "",
+        model_family: str | None = None,
+        limit: int = 10,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """多词/别名/模糊检索已保存配方，返回富摘要（含家族、底模、LoRA、尺寸与完整说明）。"""
+        from ..resources.catalog import canonical_family
+        from ..resources.search_index import _paginate, _score_document, expand_query_tokens, tokenize
+
+        target_family = canonical_family(model_family or "")
+        query_str = str(query or "").strip()
+        query_groups = expand_query_tokens(query_str)
+        default_recipe = self.default()
+        default_id = str(default_recipe.get("id") or "") if default_recipe else ""
+
+        scored: list[tuple[float, int, str, dict[str, Any]]] = []
+        for row in self.list():
+            fam = canonical_family(row.get("family") or "")
+            if target_family and fam != target_family:
+                continue
+            full = self.get(str(row.get("id") or "")) or {}
+            defaults = full.get("defaults") or {}
+            name = str(row.get("name") or row.get("id") or "")
+            desc = " ".join(str(row.get("description") or "").split())[:160]
+            model = str(row.get("model") or "")
+            raw_loras = defaults.get("loras") or []
+            lora_items: list[dict[str, Any]] = []
+            lora_names: list[str] = []
+            for item in raw_loras:
+                if isinstance(item, dict) and item.get("name"):
+                    lora_names.append(str(item["name"]))
+                    entry: dict[str, Any] = {"name": str(item["name"])}
+                    if item.get("strength") not in (None, ""):
+                        entry["strength"] = item["strength"]
+                    lora_items.append(entry)
+                elif isinstance(item, str) and item.strip():
+                    lora_names.append(item.strip())
+                    lora_items.append({"name": item.strip()})
+
+            meta_blob = " ".join(x for x in (fam, model, *lora_names, str(defaults.get("artist") or "")) if x)
+            score, match_kind = _score_document(
+                query=query_str,
+                query_groups=query_groups,
+                exact_names=(name, str(row.get("id") or "")),
+                exact_fields=(fam, model),
+                weighted_fields=(
+                    (3.0, tokenize(name), name.casefold()),
+                    (2.2, tokenize(meta_blob), meta_blob.casefold()),
+                    (1.5, tokenize(desc), desc.casefold()),
+                ),
+                include_near=True,
+            )
+            if score <= 0.0:
+                continue
+
+            is_default = str(row.get("id") or "") == default_id
+            w, h = row.get("width") or 0, row.get("height") or 0
+            summary: dict[str, Any] = {
+                "id": row["id"],
+                "name": name,
+                "is_default": is_default,
+                "family": fam or "",
+                "model_family": fam or "",
+                "description": desc,
+                "match": match_kind,
+                "score": round(score, 2),
+            }
+            if model:
+                summary["model"] = model
+            if lora_items:
+                summary["loras"] = lora_items
+            if w and h:
+                summary["size"] = f"{w}x{h}"
+            for extra_key in ("steps", "cfg", "sampler_name", "scheduler", "trigger_words"):
+                if defaults.get(extra_key) not in (None, ""):
+                    summary[extra_key] = defaults[extra_key]
+            scored.append((-score, 0 if is_default else 1, name.casefold(), summary))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        return _paginate([item[3] for item in scored], limit=limit, offset=offset)
 
     def names(self) -> list[str]:
         return [r.get("name") or r["id"] for r in self.list()]
@@ -251,6 +366,7 @@ class RecipeStore:
             data["size_presets"] = presets
         path = self.path_for(rid)
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self._invalidate_list_cache()
         return data
 
     def delete(self, name_or_id: str) -> int:
@@ -272,6 +388,8 @@ class RecipeStore:
                 if path.is_file():
                     path.unlink()
                     removed += 1
+        if removed:
+            self._invalidate_list_cache()
         return removed
 
     def save_history(self, entry: dict) -> Path:
@@ -429,6 +547,7 @@ class RecipeStore:
                 return False
             raw["family"] = family
             path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._invalidate_list_cache()
             return True
         except (OSError, json.JSONDecodeError):
             return False

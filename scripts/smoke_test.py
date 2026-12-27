@@ -59,8 +59,9 @@ if "astrbot" not in sys.modules:
             return str(self.path)
 
     class _Reply:
-        def __init__(self, chain=None):
+        def __init__(self, chain=None, **kwargs):
             self.chain = chain or []
+            self.id = kwargs.get("id", "r1")
 
     _components.Image = _Image
     _components.Reply = _Reply
@@ -516,8 +517,9 @@ def test_llm_entry_schemas() -> None:
     draw = ComfyuiDrawTool(families=registry)
     draw.refresh_schema()
     assert draw.name == "comfyui_draw"
-    assert draw.parameters["required"] == ["model_family", "prompt"]
+    assert draw.parameters["required"] == ["prompt"]
     assert draw.parameters["properties"]["model_family"]["enum"] == ["anima", "krea2"]
+    assert "recipe" in draw.parameters["properties"] and "enum" not in draw.parameters["properties"]["recipe"]
     assert draw.parameters["properties"]["lora"]["type"] == "array"
 
     with tempfile.TemporaryDirectory() as td:
@@ -533,7 +535,6 @@ def test_llm_entry_schemas() -> None:
         recipe_draw.refresh_schema()
         assert recipe_draw.name == "comfyui_recipe_draw"
         assert recipe_draw.parameters["required"] == ["prompt"]
-        assert recipe_draw.parameters["properties"]["recipe"]["enum"] == ["柔光"]
         recipe_tool = ComfyuiRecipeTool(store=store, families=registry)
         recipe_tool.refresh_schema()
         assert recipe_tool.parameters["required"] == ["action"]
@@ -637,8 +638,8 @@ def test_family_and_recipe_generation_paths() -> None:
                 steps=12,
                 save_as="柔光",
             )
-            assert "图片已发送" in result
-            assert "本地路径:" in result
+            res1 = json.loads(result)
+            assert res1["ok"] is True and res1["state"] == "sent" and res1["data"]["local_path"]
             assert store.list_history(1)[0]["family"] == "demo"
             assert client.submitted[-1]["2"]["inputs"]["text"] == "a silver cat"
             assert client.submitted[-1]["1"]["inputs"]["unet_name"] == "other.safetensors"
@@ -653,8 +654,8 @@ def test_family_and_recipe_generation_paths() -> None:
                 families=registry,
             )
             result2 = await recipe_draw.call(context, recipe="柔光", prompt="a blue bird", seed=8)
-            assert "图片已发送" in result2
-            assert "本地路径:" in result2
+            res2 = json.loads(result2)
+            assert res2["ok"] is True and res2["state"] == "sent" and res2["data"]["local_path"]
             assert store.list_history(1)[0]["recipe"] == "柔光"
             assert client.submitted[-1]["2"]["inputs"]["text"] == "a blue bird"
             assert client.submitted[-1]["1"]["inputs"]["unet_name"] == "other.safetensors"
@@ -681,7 +682,8 @@ def test_family_and_recipe_generation_paths() -> None:
                 families=moved_registry,
             )
             result3 = await moved_recipe_draw.call(context, recipe="柔光", prompt="new workflow")
-            assert "图片已发送" in result3
+            res3 = json.loads(result3)
+            assert res3["ok"] is True and res3["state"] == "sent"
             assert store.list_history(1)[0]["workflow"] == "mini-v2"
             assert event.sent == 3
             before = len(client.submitted)
@@ -689,7 +691,8 @@ def test_family_and_recipe_generation_paths() -> None:
                 {"kind": "lora", "family": "sdxl", "pattern": "soft.safetensors"}
             ]
             blocked = await recipe_draw.call(context, recipe="柔光", prompt="blocked")
-            assert "家族不匹配" in blocked and len(client.submitted) == before
+            blocked_env = json.loads(blocked)
+            assert blocked_env["ok"] is False and blocked_env["error"]["code"] == "FAMILY_MISMATCH" and len(client.submitted) == before
 
     asyncio.run(run())
     print("  family / recipe generation paths OK")
@@ -760,7 +763,7 @@ def test_qwen_edit_upload_and_output_path() -> None:
             assert profile["slots"]["prompt"]["node"] == "2"
             assert profile["slots"]["source_image"]["node"] == "1"
             client = FakeClient()
-            event = FakeEvent([Image(source)])
+            event = FakeEvent([Image(str(source))])
             context = types.SimpleNamespace(context=types.SimpleNamespace(event=event))
             tool = ComfyuiEditTool(
                 client=client, builder=builder, store=RecipeStore(root),
@@ -769,31 +772,32 @@ def test_qwen_edit_upload_and_output_path() -> None:
             tool.refresh_schema()
             assert tool.parameters["properties"]["edit_workflow"]["enum"] == ["qwen"]
             result = await tool.call(context, model_family="qwen", prompt="make the sky blue")
-            assert "图片已编辑并发送" in result and "本地路径:" in result
+            res1 = json.loads(result)
+            assert res1["ok"] is True and res1["state"] == "sent" and res1["data"]["local_path"]
             assert client.uploads[0][1] == png
             assert client.submitted[0]["1"]["inputs"]["image"] == client.uploads[0][0]
             assert client.submitted[0]["2"]["inputs"]["prompt"] == "make the sky blue"
             assert workflow["1"]["inputs"]["image"] == "old.png"
             assert event.sent == 1
             saved = tool.store.list_history(1)[0]
-            assert saved["entry"] == "edit" and saved["local_path"] in result
+            assert saved["entry"] == "edit" and saved["local_path"] == res1["data"]["local_path"]
 
             event.message_obj.message = []
             second = await tool.call(
                 context, model_family="qwen", prompt="add stars", image_path=saved["local_path"]
             )
-            assert "图片已编辑并发送" in second and client.uploads[-1][1] == edited_png
+            assert json.loads(second)["ok"] is True and client.uploads[-1][1] == edited_png
             assert event.sent == 2
 
             third = await tool.call(context, model_family="qwen", prompt="make it warmer")
-            assert "图片已编辑并发送" in third and client.uploads[-1][1] == edited_png
-            event.message_obj.message = [Reply([Image(source)])]
+            assert json.loads(third)["ok"] is True and client.uploads[-1][1] == edited_png
+            event.message_obj.message = [Reply(id="r1", chain=[Image(str(source))])]
             fourth = await tool.call(context, model_family="qwen", prompt="restore colors")
-            assert "图片已编辑并发送" in fourth and client.uploads[-1][1] == png
+            assert json.loads(fourth)["ok"] is True and client.uploads[-1][1] == png
             assert event.sent == 4
             assert client.uploads[0][0] == client.uploads[3][0], "identical edit inputs must keep their remote filename"
 
-            event.message_obj.message = [Image(source), Image(source)]
+            event.message_obj.message = [Image(str(source)), Image(str(source))]
             before = len(client.uploads)
             ambiguous = await tool.call(context, model_family="qwen", prompt="change color")
             assert "image_index" in ambiguous and len(client.uploads) == before
@@ -2295,7 +2299,7 @@ def test_resource_family_queries() -> None:
         assert await draw._resolve_model("base-v2", "anima", variants) == ("Anima/base-v2.safetensors", None)
         duplicates = {"unet_name": ["Anima/base.safetensors", "Anima/archive/base.safetensors"]}
         name, error = await draw._resolve_model("base", "anima", duplicates)
-        assert name is None and "Anima/archive/base.safetensors" in error
+        assert name is None and isinstance(error, dict) and "Anima/archive/base.safetensors" in (error.get("candidates") or [])
         name, error = await draw._resolve_model("SDXL/base.safetensors", "anima")
         assert name is None and error
         loras, error = await draw._resolve_loras("SDXL/style.safetensors", "anima")

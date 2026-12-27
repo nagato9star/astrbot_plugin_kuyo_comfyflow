@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 import time
@@ -317,23 +318,27 @@ async def outputs_and_scope(root):
         os.utime(path, (old, old))
     before_bytes = [Path(path).read_bytes() for path in paths]
     result = await tool.call(context, action="fetch")
-    assert all(path in result for path in paths) and not client.downloads and not client.history_queries
+    res_env = json.loads(result)
+    assert res_env["ok"] is True and res_env["data"]["paths"] == paths and not client.downloads and not client.history_queries
     assert [Path(path).read_bytes() for path in paths] == before_bytes
     assert all(Path(path).stat().st_mtime > old for path in paths)
     assert manage_cache(output, action="expired", days=7, max_mb=0)["removed"] == 0
     Path(paths[0]).unlink()
     second_timestamp = Path(paths[1]).stat().st_mtime_ns
     restored = await tool.call(context, action="fetch", task_id=job["id"])
-    assert paths[0] in restored and client.downloads == ["one.png"]
+    restored_env = json.loads(restored)
+    assert restored_env["ok"] is True and paths[0] in restored_env["data"]["paths"] and client.downloads == ["one.png"]
     assert Path(paths[1]).stat().st_mtime_ns >= second_timestamp
     assert Path(paths[1]).read_bytes() == before_bytes[1]
     Path(paths[0]).unlink()
     client.failed_files.add("one.png")
     failure = await tool.call(context, action="fetch", task_id=job["id"])
-    assert "补下载失败" in failure and Path(paths[1]).is_file()
+    fail_env = json.loads(failure)
+    assert fail_env["ok"] is False and Path(paths[1]).is_file()
     client.failed_files.clear()
     recovered = await tool.call(context, action="fetch", task_id=job["id"])
-    assert all(path in recovered for path in paths) and client.downloads.count("two.png") == 0
+    rec_env = json.loads(recovered)
+    assert rec_env["ok"] is True and rec_env["data"]["paths"] == paths and client.downloads.count("two.png") == 0
     assert job["delivery_state"] == "sent" and not queue.tasks
 
     await tool.call(context, action="fetch", prompt_id="external-prompt")
@@ -343,28 +348,34 @@ async def outputs_and_scope(root):
     queue.jobs["C000002"] = {**job, "id": "C000002", "umo": "session-B", "prompt_id": "pid-B"}
     tool.shared["fetched_outputs"]["pid-B"] = {"images": images, "paths": paths}
     denied = await tool.call(context, action="fetch", prompt_id="pid-B")
-    assert "当前会话没有该任务" in denied and not any(path in denied for path in paths)
+    denied_env = json.loads(denied)
+    assert denied_env["ok"] is False and denied_env["error"]["code"] == "NOT_FOUND" and not any(path in denied for path in paths)
     denied = await tool.call(context, action="fetch", prompt_id="C000002")
-    assert "当前会话没有该任务" in denied
+    assert json.loads(denied)["ok"] is False
     assert (len(client.downloads), len(client.history_queries)) == previous_counts
     assert client.history_queries == ["external-prompt"]
     denied = await tool.call(context, action="fetch", task_id="C000002")
-    assert "当前会话没有该任务" in denied
+    assert json.loads(denied)["ok"] is False
     assert (len(client.downloads), len(client.history_queries)) == previous_counts
     for key, scope in (("C000003", "session-A"), ("C000004", "session-B")):
         queue.jobs[key] = {"id": key, "umo": scope, "state": "running", "prompt_id": key}
     active = await tool.call(context, action="fetch", task_id="C000003")
-    assert "后台仍在处理" in active and len(client.downloads) == previous_counts[0]
+    active_env = json.loads(active)
+    assert active_env["ok"] is False and "后台处理" in active_env["error"]["message"] and len(client.downloads) == previous_counts[0]
     local = await tool.call(context, action="queue", include_ids=True)
-    assert local.count("任务：生成中") == 1, local
-    assert "C000003" in local and "C000004" not in local and "other-client-prompt" not in local
-    assert "编号仅为内部标记，不用向用户声明或复述。" in local
+    local_env = json.loads(local)
+    session_jobs = local_env["item"]["session_queue"]["jobs"]
+    assert len(session_jobs) == 1 and session_jobs[0]["task_id"] == "C000003", local_env
+    assert "C000004" not in local and "other-client-prompt" not in local
+    assert (local_env.get("internal") or {}).get("do_not_echo") is True
     assert queue.find("C000003", "session-A") is not None
     assert queue.find("C000004", "session-A") is None
     queue.jobs["C000005"] = {**queue.jobs["C000003"], "id": "C000005"}
-    assert (await tool.call(context, action="queue")).count("编号仅为内部标记") == 1
+    two_jobs_env = json.loads(await tool.call(context, action="queue"))
+    assert len(two_jobs_env["item"]["session_queue"]["jobs"]) == 2
     status = await tool.call(context, action="status", task_id="C000001")
-    assert "输出图片：2 张" in status and not any(path in status for path in paths)
+    status_env = json.loads(status)
+    assert status_env["ok"] is True and status_env["item"]["images_count"] == 2 and not any(path in status for path in paths)
 
     stats = ComfyuiSystemStatsTool(client=client)
     global_queue = await stats.call(context)
@@ -379,7 +390,8 @@ async def outputs_and_scope(root):
     assert "运行中 1 个，待执行 1 个" in await stats.call(context)
     direct = ComfyuiJobTool(client=client)
     result = await direct.call(context, action="status", prompt_id="external-prompt", include_ids=True)
-    assert "已完成" in result and "prompt_id=external-prompt" in result
+    direct_env = json.loads(result)
+    assert direct_env["ok"] is True and direct_env["item"]["prompt_id"] == "external-prompt"
     assert "other-client-prompt" not in await direct.call(context, action="queue", include_ids=True)
     print("output reuse / selective recovery / partial failure retry / external prompt recovery OK")
     print("session task isolation / active download guard / global GPU and queue diagnostics OK")
